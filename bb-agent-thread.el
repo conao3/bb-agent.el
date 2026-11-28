@@ -604,6 +604,7 @@ pull request menu."
   (let* ((id bb-agent-thread-id)
          (meta (vow-await (bb-agent--run-json "thread" "show" id))))
     (setq bb-agent-thread--meta meta)
+    (bb-agent-thread--note-attention (alist-get 'thread meta))
     (rename-buffer (bb-agent-thread--buffer-name (bb-agent-thread--title) id) t)
     (when-let* ((compose (bb-agent-compose--find id)))
       (with-current-buffer compose
@@ -620,6 +621,23 @@ pull request menu."
                                              (alist-get 'contextWindowTokens snapshot)))))
     (force-mode-line-update)
     (bb-agent-thread--schedule-redraw)))
+
+(defvar-local bb-agent-thread--attention nil
+  "The thread's latest attention time when the NEW line was last placed.")
+
+(defun bb-agent-thread--note-attention (thread)
+  "Place the NEW line again when THREAD has news since it was last placed.
+As in the GUI, news while the thread is shown is marked read."
+  (let ((read (alist-get 'lastReadAt thread))
+        (attention (alist-get 'latestAttentionAt thread)))
+    (when (and (numberp attention) bb-agent-thread--attention
+               (not (equal attention bb-agent-thread--attention)))
+      (setq bb-agent-timeline-unread-cutoff (and (numberp read) (< read attention) read))
+      (when (and bb-agent-thread-mark-read (get-buffer-window (current-buffer) t)
+                 (numberp read) (< read attention))
+        (vow-catch (bb-agent--run "thread" "read" bb-agent-thread-id) #'ignore)))
+    (when (numberp attention)
+      (setq bb-agent-thread--attention attention))))
 
 (defun bb-agent-thread--buffer-name (title id)
   "Return the name of the buffer of the thread ID titled TITLE."
@@ -1038,7 +1056,8 @@ With OTHER-WINDOW, show it in another window, as the GUI's split."
                      (with-current-buffer buffer
                        (setq bb-agent-timeline-unread-cutoff
                              (and (numberp read) (numberp attention) (< read attention) read)
-                             bb-agent-thread--show-unread bb-agent-timeline-unread-cutoff)
+                             bb-agent-thread--show-unread bb-agent-timeline-unread-cutoff
+                             bb-agent-thread--attention attention)
                        (bb-agent-thread--schedule-redraw))))
                  (when bb-agent-thread-mark-read
                    (bb-agent--run "thread" "read" thread-id))))
