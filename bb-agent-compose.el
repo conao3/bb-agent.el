@@ -521,9 +521,27 @@ With NO-SELECT, keep the thread's window selected."
                        (display-buffer buffer
                                        `((display-buffer-below-selected)
                                          (window-height . ,bb-agent-compose-height)))))))
-    (when (and window (not no-select))
-      (select-window window))
+    (when window
+      (set-window-parameter window 'bb-agent-composer thread-id)
+      (add-hook 'window-buffer-change-functions #'bb-agent-compose--tidy-windows)
+      (unless no-select
+        (select-window window)))
     buffer))
+
+(defun bb-agent-compose--tidy-windows (frame)
+  "Delete the composer windows of FRAME whose thread is no longer shown.
+A composer window stays while it shows the composer it was opened for
+and the frame shows that composer's thread."
+  (dolist (window (window-list frame 'no-minibuf))
+    (when-let* ((thread-id (window-parameter window 'bb-agent-composer)))
+      (let ((composer (bb-agent-compose--find thread-id)))
+        (cond
+         ((not (eq (window-buffer window) composer))
+          (set-window-parameter window 'bb-agent-composer nil))
+         ((let ((thread (bb-agent-thread-buffer thread-id)))
+            (and thread (get-buffer-window thread frame))))
+         ((cdr (window-list frame 'no-minibuf))
+          (delete-window window)))))))
 
 ;;;###autoload
 (defun bb-agent-new-thread ()

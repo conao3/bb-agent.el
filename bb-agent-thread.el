@@ -185,6 +185,8 @@ Between items, the item before POSITION is the anchor."
       (bb-agent-timeline-insert bb-agent-thread--timeline))
     (when bb-agent-thread--queue
       (bb-agent-thread--insert-queue bb-agent-thread--queue))
+    (when-let* ((tasks (bb-agent-thread--background-tasks)))
+      (bb-agent-thread--insert-background tasks))
     (when (alist-get 'archivedAt (alist-get 'thread bb-agent-thread--meta))
       (insert "\n" (propertize "  This thread is archived.  Press U to unarchive it.\n" 'face 'shadow)))
     (bb-agent-thread--restore-places places))
@@ -198,6 +200,27 @@ Between items, the item before POSITION is the anchor."
 (defun bb-agent-thread--queue-text (entry)
   "Return the text of the queued message ENTRY."
   (string-join (delq nil (mapcar (lambda (part) (alist-get 'text part)) (alist-get 'content entry))) " "))
+
+(defun bb-agent-thread--background-tasks ()
+  "Return the background task items of the thread that still run."
+  (when bb-agent-thread--timeline
+    (seq-filter (lambda (item)
+                  (and (eq (bb-agent-item-kind item) 'backgroundTask)
+                       (equal (alist-get 'taskStatus (bb-agent-item-data item)) "running")))
+                (bb-agent-timeline-item-list bb-agent-thread--timeline))))
+
+(defun bb-agent-thread--insert-background (tasks)
+  "Insert the running background TASKS as a card with a Stop button.
+The GUI shows the same card above its composer."
+  (insert "\n" (propertize (format "  Background (%d)" (length tasks)) 'face 'bb-agent-running) "\n")
+  (dolist (task tasks)
+    (let ((data (bb-agent-item-data task)))
+      (bb-agent-timeline--insert-body
+       (format "%s  %s" (or (alist-get 'description data) "task") (or (alist-get 'taskType data) ""))
+       'default)))
+  (insert "    ")
+  (insert-text-button "[Stop]" 'action (lambda (_) (bb-agent-thread-stop)) 'follow-link t)
+  (insert "\n"))
 
 (defun bb-agent-thread--insert-queue (queue)
   "Insert the queued messages QUEUE as a card with buttons, as the GUI does."
@@ -273,7 +296,7 @@ Between items, the item before POSITION is the anchor."
            (list (concat " " (propertize (or (bb-agent-thread--title) "") 'face 'bold))
                  (cond (pending (propertize "waiting for you (a)" 'face 'bb-agent-attention))
                        (running (propertize "working (s: stop)" 'face 'bb-agent-running))
-                       ((equal (alist-get 'status thread) "active")
+                       ((or (equal (alist-get 'status thread) "active") (bb-agent-thread--background-tasks))
                         (propertize "background work (s: stop)" 'face 'bb-agent-running))
                        (t (or (alist-get 'status thread) "")))
                  (alist-get 'providerId thread)
@@ -530,7 +553,7 @@ Between items, the item before POSITION is the anchor."
   (or bb-agent-thread-id (user-error "Not in a bb thread buffer")))
 
 (defun bb-agent-thread-stop ()
-  "Stop the turn that the thread runs."
+  "Stop the thread's turn and its background tasks."
   (interactive)
   (let ((id (bb-agent-thread--id)))
     (bb-agent--action (bb-agent--run "thread" "stop" id) (lambda (_) (message "bb: stopped")))))

@@ -422,6 +422,30 @@
                 (append editing (list (buffer-string) (bb-agent-compose--get :edit)))))
             '("First line\nSecond line" t "" nil))))
 
+(cort-deftest bb-agent/background-card
+  '((:equal (with-temp-buffer
+              (setq-local bb-agent-thread--timeline (bb-agent-timeline-create))
+              (dolist (event (list (bb-agent-tests--event
+                                    5 "item/started"
+                                    '((item . ((type . "backgroundTask") (id . "i3") (status . "pending")
+                                               (taskStatus . "running") (taskType . "local_bash")
+                                               (description . "Run sleep 300")))))))
+                (bb-agent-timeline-apply bb-agent-thread--timeline event))
+              (bb-agent-thread--insert-background (bb-agent-thread--background-tasks))
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "\n  Background (1)\n    Run sleep 300  local_bash\n    [Stop]\n")
+    (:equal (with-temp-buffer
+              (setq-local bb-agent-thread--timeline (bb-agent-timeline-create))
+              (dolist (event (list (bb-agent-tests--event
+                                    5 "item/started"
+                                    '((item . ((type . "backgroundTask") (id . "i3") (taskStatus . "running")))))
+                                   (bb-agent-tests--event
+                                    9 "item/backgroundTask/completed"
+                                    '((item . ((type . "backgroundTask") (id . "i3") (taskStatus . "stopped")))))))
+                (bb-agent-timeline-apply bb-agent-thread--timeline event))
+              (bb-agent-thread--background-tasks))
+            nil)))
+
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer
               (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))
