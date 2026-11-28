@@ -155,7 +155,7 @@
             "\n  ! Approval needed\n    Run curl -sI https://example.test\n    Fetch headers\n    [Allow once] [Allow for session] [Deny] \n")
     (:equal (bb-agent-tests--render (list (bb-agent-tests--approval-event 20 "pending")
                                           (bb-agent-tests--approval-event 21 "resolved")))
-            "  Approved for this session: Run curl -sI https://example.test\n")))
+            "")))
 
 (cort-deftest bb-agent/timeline-question-card
   '((:equal (bb-agent-tests--render
@@ -628,6 +628,17 @@
     (:equal (bb-agent-timeline--resolution-text
              '((payload . ((subject . ((kind . "plan"))))) (resolution . ((decision . "deny")))))
             "kept planning")))
+
+(cort-deftest bb-agent/timeline-denied-summary
+  '((:equal (bb-agent-timeline-summary
+             (list (bb-agent-tests--work-item 'reasoning)
+                   (bb-agent-item--create :id "f" :kind 'fileChange :status "interrupted"
+                                          :data '((approvalStatus . "denied") (changes . ())))))
+            "Denied 1 file change  1 interrupted")
+    (:equal (bb-agent-timeline-summary
+             (list (bb-agent-item--create :id "c" :kind 'commandExecution :status "running"
+                                          :data '((approvalStatus . "waiting_for_approval")))))
+            "Waiting for approval on 1 command")))
 
 (cort-deftest bb-agent/timeline-collapsed-turn
   '((:equal (let ((bb-agent-timeline-completed-turns 'collapse))

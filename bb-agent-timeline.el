@@ -324,14 +324,13 @@ timeline matches what reading the thread again shows."
        (not (equal (bb-agent-item-status item) "pending"))))
 
 (defun bb-agent-timeline--work-p (item)
-  "Return non-nil when ITEM is work rather than a message or a card.
-An approval that was answered counts as work, as the GUI folds it in."
-  (or (memq (bb-agent-item-kind item) bb-agent-timeline--work-kinds)
-      (bb-agent-timeline--settled-approval-p item)))
+  "Return non-nil when ITEM is work rather than a message or a card."
+  (memq (bb-agent-item-kind item) bb-agent-timeline--work-kinds))
 
 (defun bb-agent-timeline--hidden-p (item)
   "Return non-nil when ITEM is not drawn, as the GUI suppresses it."
   (or (eq (bb-agent-timeline--get (bb-agent-item-data item) 'presentation 'suppress) t)
+      (bb-agent-timeline--settled-approval-p item)
       (and (eq (bb-agent-item-kind item) 'agentMessage)
            (string-empty-p (string-trim (or (bb-agent-item-text item) ""))))
       (memq (bb-agent-item-kind item) '(unknown userMessage))))
@@ -418,6 +417,32 @@ An approval that was answered counts as work, as the GUI folds it in."
         (_ (format "Edited %s" (bb-agent-timeline--plural (apply #'+ (mapcar (lambda (entry) (nth 2 entry)) present))
                                                           "file")))))))
 
+(defun bb-agent-timeline--approval-summary (items)
+  "Return the GUI's title for work ITEMS that all wait for or were denied approval.
+Return nil unless every command, file change and tool call in ITEMS has
+the same approval status and no other work is among them."
+  (let ((status nil) (commands 0) (changes 0) (tools 0) (ok t))
+    (dolist (item items)
+      (let ((kind (bb-agent-item-kind item))
+            (approval (alist-get 'approvalStatus (bb-agent-item-data item))))
+        (cond ((eq kind 'reasoning))
+              ((and (memq kind '(commandExecution fileChange toolCall)) (stringp approval)
+                    (or (null status) (equal status approval)))
+               (setq status approval)
+               (pcase kind
+                 ('commandExecution (cl-incf commands))
+                 ('fileChange (cl-incf changes))
+                 (_ (cl-incf tools))))
+              (t (setq ok nil)))))
+    (when (and ok status)
+      (let ((detail (string-join (delq nil (list (when (> commands 0) (bb-agent-timeline--plural commands "command"))
+                                                 (when (> changes 0) (bb-agent-timeline--plural changes "file change"))
+                                                 (when (> tools 0) (bb-agent-timeline--plural tools "tool"))))
+                                 ", ")))
+        (if (equal status "denied")
+            (format "Denied %s" detail)
+          (format "Waiting for approval on %s" detail))))))
+
 (defun bb-agent-timeline-summary (items)
   "Return the one-line summary of the work ITEMS, in the GUI's words.
 Each kind of work gives one phrase, in the order the kinds first
@@ -460,14 +485,18 @@ appear; thoughts and answers are not counted."
                          ('tools (format "Ran %s" (bb-agent-timeline--plural (count 'toolCall) "tool")))))
                      (nreverse categories))))
              (errors (cl-count-if #'bb-agent-timeline--failed-p items))
-             (text (if phrases
+             (interrupted (cl-count-if (lambda (item) (equal (bb-agent-item-status item) "interrupted")) items))
+             (approval (bb-agent-timeline--approval-summary items))
+             (text (if approval approval (if phrases
                        (string-join (cons (car phrases)
                                           (mapcar (lambda (phrase)
                                                     (concat (downcase (substring phrase 0 1)) (substring phrase 1)))
                                                   (cdr phrases)))
                                     ", ")
-                     "Worked")))
-        (concat text (if (> errors 0) (format "  %s" (bb-agent-timeline--plural errors "error")) ""))))))
+                     "Worked"))))
+        (concat text
+                (if (> errors 0) (format "  %s" (bb-agent-timeline--plural errors "error")) "")
+                (if (> interrupted 0) (format "  %d interrupted" interrupted) ""))))))
 
 (defconst bb-agent-timeline--active-verbs
   '(("Explored" . "Exploring") ("Ran" . "Running") ("Edited" . "Editing") ("Created" . "Creating")
