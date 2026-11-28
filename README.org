@@ -7,14 +7,14 @@
 [[https://github.com/conao3/bb-agent.el/actions/workflows/ci.yml][https://github.com/conao3/bb-agent.el/actions/workflows/ci.yml/badge.svg]]
 
 * Description
-bb-agent.el is an Emacs frontend for [[https://github.com/get-bb/bb][bb]], the agent IDE that runs coding agents in threads.  It lists the threads, shows a thread's conversation as it grows, sends messages, answers approval requests and starts new threads.
+bb-agent.el is an Emacs frontend for [[https://github.com/get-bb/bb][bb]], the agent IDE that runs coding agents in threads.  It is meant to be used the way the bb GUI is: a live thread list, each thread's conversation streaming as the agent works, approvals and questions answered with buttons, and a composer with the GUI's model, reasoning, permission, plan and attachment settings.
 
 bb-agent.el uses bb as a headless component.  Every action is a call to the =bb= CLI, and live updates come from [[https://github.com/conao3/ts-bb-events][bb-events]], which streams the bb server's change notifications as JSON lines.  Threads run on the bb server, so they keep running when Emacs exits, and the same threads stay available in the bb desktop app and browser.
 
 This is an unofficial package.  bb-events relies on bb's realtime socket, which bb does not document; [[https://github.com/get-bb/bb/issues/8300][get-bb/bb#8300]] proposes the same stream for the =bb= CLI.
 
 * Install
-bb-agent.el needs Emacs 31.1, [[https://github.com/conao3/vow.el][vow]], the =bb= CLI connected to a bb server, and =bb-events=.
+bb-agent.el needs Emacs 31.1, [[https://github.com/conao3/vow.el][vow]], the =bb= CLI connected to a bb server, and =bb-events= 0.3.0 or later.  [[https://github.com/jrblevin/markdown-mode][markdown-mode]] is optional; with it, replies are fontified as markdown.
 
 Install =bb-events= with Nix, or build it from its repository:
 
@@ -33,29 +33,94 @@ Then install vow and bb-agent.el:
 #+end_src
 
 * Usage
-=M-x bb-agent= lists the threads, newest first, and follows the server: rows change while agents work, and =!= marks a thread that waits for an answer.  The mode line shows whether bb-agent.el follows the server (=live=) and how many threads wait.
+bb-agent.el follows the bb GUI's layout: a thread list as the sidebar, a thread buffer as the conversation, and a composer below the thread.
 
-| Key   | Thread list                      | Thread buffer          |
-|-------+----------------------------------+------------------------|
-| =RET= | Open the thread's conversation   |                        |
-| =t=   | Send a message                   | Send a message         |
-| =a=   | Answer an approval or permission | Same                   |
-| =+=   | Start a thread in a project      |                        |
-| =D=   | Archive the thread               |                        |
-| =g=   | Refresh                          | Refresh                |
+** Thread list
+=M-x bb-agent= lists the threads and follows the server, so rows change while agents work.  Pinned threads come first.  The mark before a title shows the state, as the GUI's sidebar does:
 
-A thread buffer shows =bb thread log --format minimal=.  It refreshes whenever the thread changes, including while a turn runs, and keeps point at the end when point was there.
+| Mark | State                                            |
+|------+--------------------------------------------------|
+| =!=  | An unread error, or a queued message that failed |
+| =?=  | Waiting for an approval or an answer             |
+| =P=  | A plan waits for approval                        |
+| =●=  | Working                                          |
+| =•=  | Unread                                           |
+| =◌=  | A background task runs                           |
+| =…=  | Messages wait in the queue                       |
 
-=+= starts the thread in the project's checkout, as the GUI does by default.
+The mode line shows whether bb-agent.el follows the server (=live=) and how many threads wait.
 
-=a= answers approvals (approve or deny) and permission requests (grant for the turn or the session, or deny).  Questions with choices are answered with =bb thread interactions answer= for now.
+| Key        | Action                                         |
+|------------+------------------------------------------------|
+| =RET=, =o= | Open the thread (=o= in the other window)      |
+| =n=, =p=   | Next or previous thread                        |
+| =N=        | Next thread that waits for you                 |
+| =+=        | Start a new thread                             |
+| =a=        | Answer the thread's approval or question       |
+| =P=, =r=   | Pin or unpin; mark read or unread              |
+| =R=, =T=   | Rename; regenerate the title                   |
+| =D=, =X=   | Archive (or unarchive); delete                 |
+| =w=        | Copy the thread's link                         |
+| =s=, =/=   | Search threads                                 |
+| =A=        | Show or hide archived threads                  |
+| =O=, =S=   | Group by none, project or machine; change sort |
+| =TAB=      | Fold a group                                   |
+
+** Thread buffer
+A thread buffer shows the conversation as the GUI's timeline: your messages, the agent's replies, and the work between them folded into one summary line, such as =Explored 3 files, ran 2 commands=.  It streams the agent's text and command output while a turn runs.  An approval, a plan or a question shows as a card with buttons; =RET= on a button answers it.  A queued message shows as a card with =[Send now]=, =[Steer now]= and =[Delete]=.
+
+| Key            | Action                                      |
+|----------------+---------------------------------------------|
+| =TAB=, =S-TAB= | Fold or unfold the item at point; all items |
+| =n=, =p=       | Next or previous item                       |
+| =M-n=, =M-p=   | Next or previous message of yours           |
+| =c=            | Open the composer                           |
+| =a=            | Answer the pending approval or question     |
+| =s=, =r=       | Stop the turn; retry the last turn          |
+| =e=            | Edit your last message                      |
+| =f=            | Fork the thread at the item at point        |
+| =C=, =K=       | Compact; clear the context                  |
+| =d=            | Show the environment's diff                 |
+| =T=            | Open the environment's terminal             |
+| =i=            | Show the thread's details                   |
+| =w=, =R=       | Copy the link; rename                       |
+| =D=, =U=       | Archive; unarchive                          |
+| =G=            | Load the whole thread again                 |
+
+** Composer
+The composer is a text buffer below the thread.  Its header line shows the model, the reasoning level, the permission mode and the toggles.  Type =@= to complete a path in the environment and =/= at the start to complete a command.  =M-x bb-agent-new-thread= (or =+= in the list) opens a composer for a new thread, which starts in the project's checkout, as the GUI does by default.
+
+| Key       | Action                                           |
+|-----------+--------------------------------------------------|
+| =C-c C-c= | Send; while the agent works, queue it (or steer) |
+| =C-c C-q= | Queue the message                                |
+| =C-c C-l= | Send at a later time                             |
+| =C-c C-s= | Stop the turn                                    |
+| =C-c C-m= | Choose the model                                 |
+| =C-c C-r= | Choose the reasoning level                       |
+| =C-c C-p= | Choose the permission mode                       |
+| =C-c C-t= | Toggle plan mode                                 |
+| =C-c C-f= | Toggle fast mode                                 |
+| =C-c C-a= | Attach a file or an image                        |
+| =C-c C-k= | Remove the attachments                           |
+| =C-c C-o= | Choose the project (new thread)                  |
+| =C-c C-h= | Choose the machine (new thread)                  |
+| =C-c C-e= | Choose the environment (new thread)              |
+| =C-c C-b= | Choose the base branch (new thread)              |
+| =C-c C-z= | Go back to the thread                            |
 
 * Customize
-- =bb-agent-cli-command=: the bb CLI (default ="bb"=).  If =bb= on your =PATH= is babashka, set this to the bb CLI's path.
-- =bb-agent-events-command=: bb-events (default ="bb-events"=).
-- =bb-agent-thread-log-limit=: user turns a thread buffer shows (default 20).
-- =bb-agent-refresh-delay=: seconds to wait after a notification before refreshing (default 0.2).
+- =bb-agent-cli-command=: the bb CLI (default =("bb")=).  If =bb= on your =PATH= is babashka, set this to the bb CLI's path.
+- =bb-agent-events-command=: bb-events (default =("bb-events")=).
+- =bb-agent-refresh-delay=: seconds to wait after a notification before refreshing the list (default 0.2).
 - =bb-agent-change-functions=: functions called with each bb-events line, for your own reactions to changes.
+- =bb-agent-list-group-by=, =bb-agent-list-sort=: the thread list's grouping and order.
+- =bb-agent-thread-mark-read=: whether opening a thread marks it read (default t).
+- =bb-agent-thread-redraw-delay=: seconds to collect events before a thread buffer redraws (default 0.05).
+- =bb-agent-timeline-fontify-markdown=: fontify replies as markdown with =markdown-mode= (default t).
+- =bb-agent-timeline-user-fold-lines=, =bb-agent-timeline-output-lines=: when a long message folds, and how much command output a thread shows.
+- =bb-agent-compose-followup=: what =C-c C-c= does while the agent works, =queue= or =steer= (default =queue=).
+- =bb-agent-compose-height=: the composer window's height (default 8).
 
 * Contribution
 Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.el][keg]].
