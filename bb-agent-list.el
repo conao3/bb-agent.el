@@ -1,0 +1,510 @@
+;;; bb-agent-list.el --- The bb thread list  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Naoya Yamashita
+
+;; Author: Naoya Yamashita <conao3@gmail.com>
+;; URL: https://github.com/conao3/bb-agent.el
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; The list of bb threads, as the GUI's sidebar shows it: a status mark
+;; for each thread, pinned threads first, grouped by project or machine,
+;; and kept up to date by bb-events.
+
+;;; Code:
+
+(require 'bb-agent-core)
+(require 'bb-agent-thread)
+(require 'bb-agent-compose)
+
+(defcustom bb-agent-list-group-by 'none
+  "How the thread list groups threads: `none', `project' or `machine'."
+  :type '(choice (const none) (const project) (const machine))
+  :group 'bb-agent)
+
+(defcustom bb-agent-list-sort 'updated
+  "How the thread list sorts threads: `updated', `created' or `title'."
+  :type '(choice (const updated) (const created) (const title))
+  :group 'bb-agent)
+
+(defface bb-agent-list-unread
+  '((t :inherit bold))
+  "Face of the title of an unread thread."
+  :group 'bb-agent)
+
+(defface bb-agent-list-group
+  '((t :inherit font-lock-type-face :weight bold :extend t))
+  "Face of a group heading in the thread list."
+  :group 'bb-agent)
+
+(defconst bb-agent-list-buffer-name "*bb threads*"
+  "Name of the thread list buffer.")
+
+(defvar-local bb-agent-list--threads nil
+  "Threads that the list shows, as parsed from the bb CLI.")
+
+(defvar-local bb-agent-list--archived nil
+  "Non-nil when the list shows archived threads.")
+
+(defvar-local bb-agent-list--descending t
+  "Non-nil when the list sorts newest first.")
+
+(defvar-local bb-agent-list--collapsed nil
+  "Group headings that are folded.")
+
+(defvar bb-agent-list--events-process nil
+  "The bb-events process that follows the thread list.")
+
+(defvar bb-agent-list--events-state 'stopped
+  "State of the list's bb-events connection.")
+
+
+;;; Status
+
+(defun bb-agent-list--unread-p (thread)
+  "Return non-nil when THREAD has news the user has not opened."
+  (let ((read (alist-get 'lastReadAt thread))
+        (attention (alist-get 'latestAttentionAt thread)))
+    (and (numberp attention) (or (not (numberp read)) (< read attention)))))
+
+(defun bb-agent-list--status (thread)
+  "Return the GUI's status of THREAD, by its priority order."
+  (let ((runtime (alist-get 'displayStatus (alist-get 'runtime thread)))
+        (activity (alist-get 'activity thread))
+        (unread (bb-agent-list--unread-p thread)))
+    (cond
+     ((and unread (member (alist-get 'status thread) '("error" "failed"))) 'unread-error)
+     ((eq (alist-get 'hasPendingInteraction thread) t) 'waiting)
+     ((> (or (alist-get 'activePlanModeCount activity) 0) 0) 'plan)
+     ((member runtime '("active" "starting" "running")) 'working)
+     ((> (or (alist-get 'activeWorkflowCount activity) 0) 0) 'working)
+     ((member (alist-get 'queuedWork thread) '("failed")) 'queued-failed)
+     (unread 'unread)
+     ((or (> (or (alist-get 'activeBackgroundAgentCount activity) 0) 0)
+          (> (or (alist-get 'activeBackgroundCommandCount activity) 0) 0))
+      'background)
+     ((member (alist-get 'queuedWork thread) '("waiting" "queued")) 'queued)
+     (t 'idle))))
+
+(defun bb-agent-list--mark (status)
+  "Return the mark of STATUS for the thread list."
+  (pcase status
+    ('unread-error (propertize "!" 'face 'error))
+    ('waiting (propertize "?" 'face 'warning))
+    ('plan (propertize "P" 'face 'warning))
+    ('working (propertize "●" 'face 'success))
+    ('queued-failed (propertize "!" 'face 'error))
+    ('unread (propertize "•" 'face 'link))
+    ('background (propertize "◌" 'face 'shadow))
+    ('queued (propertize "…" 'face 'shadow))
+    (_ " ")))
+
+(defun bb-agent-list--age (milliseconds)
+  "Return how long ago MILLISECONDS was, briefly."
+  (if (not (numberp milliseconds))
+      ""
+    (let ((seconds (- (float-time) (/ milliseconds 1000.0))))
+      (cond ((< seconds 60) "now")
+            ((< seconds 3600) (format "%dm" (floor seconds 60)))
+            ((< seconds 86400) (format "%dh" (floor seconds 3600)))
+            (t (format "%dd" (floor seconds 86400)))))))
+
+
+;;; Drawing
+
+(defun bb-agent-list--title (thread)
+  "Return the title of THREAD."
+  (or (alist-get 'title thread) (alist-get 'titleFallback thread) (alist-get 'id thread)))
+
+(defun bb-agent-list--sorted (threads)
+  "Return THREADS in the list's order."
+  (let ((key (pcase bb-agent-list-sort
+               ('created (lambda (thread) (or (alist-get 'createdAt thread) 0)))
+               ('title (lambda (thread) (downcase (bb-agent-list--title thread))))
+               (_ (lambda (thread) (or (alist-get 'updatedAt thread) 0))))))
+    (sort (copy-sequence threads)
+          :key key
+          :lessp (if (eq bb-agent-list-sort 'title) #'string< #'<)
+          :reverse (if (eq bb-agent-list-sort 'title) (not bb-agent-list--descending) bb-agent-list--descending))))
+
+(defun bb-agent-list--group-of (thread projects machines)
+  "Return the group heading of THREAD, naming from PROJECTS and MACHINES."
+  (pcase bb-agent-list-group-by
+    ('project (if (alist-get 'projectId thread)
+                  (bb-agent--name-of (alist-get 'projectId thread) projects)
+                "No project"))
+    ('machine (bb-agent--name-of (alist-get 'environmentHostId thread) machines))
+    (_ nil)))
+
+(defun bb-agent-list--insert-thread (thread projects machines)
+  "Insert the row of THREAD, naming from PROJECTS and MACHINES."
+  (let* ((status (bb-agent-list--status thread))
+         (start (point))
+         (title (bb-agent-list--title thread))
+         (project (if (alist-get 'projectId thread)
+                      (bb-agent--name-of (alist-get 'projectId thread) projects) ""))
+         (machine (bb-agent--short-machine (bb-agent--name-of (alist-get 'environmentHostId thread) machines))))
+    (insert " " (bb-agent-list--mark status) " "
+            (propertize (truncate-string-to-width title 70 nil ?\s "…")
+                        'face (if (memq status '(unread unread-error waiting)) 'bb-agent-list-unread 'default))
+            "  "
+            (propertize (truncate-string-to-width (if (eq bb-agent-list-group-by 'project) "" project) 16 nil ?\s "…")
+                        'face 'shadow)
+            " "
+            (propertize (truncate-string-to-width machine 8 nil ?\s) 'face 'font-lock-constant-face)
+            " "
+            (propertize (truncate-string-to-width (or (alist-get 'providerId thread) "") 12 nil ?\s)
+                        'face 'shadow)
+            " "
+            (propertize (bb-agent-list--age (alist-get 'updatedAt thread)) 'face 'shadow)
+            "\n")
+    (put-text-property start (point) 'bb-agent-thread (alist-get 'id thread))))
+
+(defun bb-agent-list--insert-heading (heading count)
+  "Insert the group HEADING of COUNT threads."
+  (let ((start (point))
+        (folded (member heading bb-agent-list--collapsed)))
+    (insert (propertize (format "%s %s (%d)" (if folded "▸" "▾") heading count) 'face 'bb-agent-list-group) "\n")
+    (put-text-property start (point) 'bb-agent-group heading)
+    (not folded)))
+
+(defun bb-agent-list-redraw ()
+  "Redraw the thread list, keeping point on the same thread."
+  (let* ((thread-at-point (get-text-property (point) 'bb-agent-thread))
+         (group-at-point (get-text-property (point) 'bb-agent-group))
+         (line (line-number-at-pos))
+         (projects (ignore-errors (bb-agent--projects)))
+         (machines (ignore-errors (bb-agent--machines)))
+         (threads (bb-agent-list--sorted bb-agent-list--threads))
+         (pinned (seq-filter (lambda (thread) (alist-get 'pinnedAt thread)) threads))
+         (rest (seq-remove (lambda (thread) (alist-get 'pinnedAt thread)) threads))
+         (inhibit-read-only t))
+    (erase-buffer)
+    (when bb-agent-list--archived
+      (insert (propertize "Archived threads\n" 'face 'bb-agent-list-group)))
+    (when pinned
+      (when (bb-agent-list--insert-heading "Pinned" (length pinned))
+        (dolist (thread pinned) (bb-agent-list--insert-thread thread projects machines))))
+    (if (eq bb-agent-list-group-by 'none)
+        (progn
+          (when pinned (bb-agent-list--insert-heading "Threads" (length rest)))
+          (unless (and pinned (member "Threads" bb-agent-list--collapsed))
+            (dolist (thread rest) (bb-agent-list--insert-thread thread projects machines))))
+      (let ((groups nil))
+        (dolist (thread rest)
+          (let ((heading (bb-agent-list--group-of thread projects machines)))
+            (push thread (alist-get heading groups nil nil #'equal))))
+        (dolist (group (sort groups :key #'car :lessp #'string<))
+          (when (bb-agent-list--insert-heading (car group) (length (cdr group)))
+            (dolist (thread (nreverse (cdr group)))
+              (bb-agent-list--insert-thread thread projects machines))))))
+    (when (null threads)
+      (insert (propertize (if bb-agent-list--archived "No archived threads.\n" "No threads.  Press + to start one.\n")
+                          'face 'shadow)))
+    (goto-char (point-min))
+    (let ((found (or (and thread-at-point (text-property-any (point-min) (point-max) 'bb-agent-thread thread-at-point))
+                     (and group-at-point (text-property-any (point-min) (point-max) 'bb-agent-group group-at-point)))))
+      (if found (goto-char found) (forward-line (1- line))))))
+
+(vow-defun bb-agent-list--refresh ()
+  "Fetch the threads and redraw the current list buffer."
+  (let ((threads (vow-await (apply #'bb-agent--run-json "thread" "list"
+                                   (when bb-agent-list--archived '("--archived"))))))
+    (setq bb-agent-list--threads threads)
+    (bb-agent-list-redraw)))
+
+(defun bb-agent-list--mode-line ()
+  "Return the list's status for the mode line."
+  (let ((waiting (cl-count-if (lambda (thread) (eq (alist-get 'hasPendingInteraction thread) t))
+                              bb-agent-list--threads))
+        (working (cl-count-if (lambda (thread) (eq (bb-agent-list--status thread) 'working))
+                              bb-agent-list--threads)))
+    (format " [%s, %d threads, %d working, %d waiting]"
+            (pcase bb-agent-list--events-state
+              ('live "live") ('connecting "connecting") ('reconnecting "reconnecting")
+              (other (format "%s" other)))
+            (length bb-agent-list--threads) working waiting)))
+
+
+;;; Following changes
+
+(defun bb-agent-list--relevant-p (record)
+  "Return non-nil when RECORD changes what the thread list shows."
+  (let ((metadata (alist-get 'Metadata record)))
+    (or (cl-some (lambda (change) (not (equal change "events-appended")))
+                 (alist-get 'Changes record))
+        (assq 'StatusChange metadata)
+        (assq 'HasPendingInteraction metadata))))
+
+(defun bb-agent-list--on-record (record)
+  "Handle the bb-events RECORD for the thread list."
+  (pcase (alist-get 'Type record)
+    ("connected" (setq bb-agent-list--events-state 'live)
+     (bb-agent--schedule-refresh (get-buffer bb-agent-list-buffer-name)))
+    ("disconnected" (setq bb-agent-list--events-state 'reconnecting))
+    ("changed"
+     (when (and (equal (alist-get 'Entity record) "thread") (bb-agent-list--relevant-p record))
+       (bb-agent--schedule-refresh (get-buffer bb-agent-list-buffer-name)))))
+  (run-hook-with-args 'bb-agent-change-functions record)
+  (force-mode-line-update t))
+
+(defun bb-agent-list-events-start ()
+  "Start following the thread list."
+  (interactive)
+  (unless (process-live-p bb-agent-list--events-process)
+    (let ((process (bb-agent--start-lines
+                    "bb-events" '("changes" "follow-changes" "--targets" "Kind=thread-list")
+                    #'bb-agent-list--on-record
+                    (lambda (status)
+                      (setq bb-agent-list--events-process nil
+                            bb-agent-list--events-state (format "stopped (%s)" status))
+                      (force-mode-line-update t)))))
+      (if (stringp process)
+          (progn (setq bb-agent-list--events-state (format "not following (%s)" process))
+                 (message "bb: %s; set `bb-agent-events-command'" process))
+        (setq bb-agent-list--events-process process
+              bb-agent-list--events-state 'connecting)))))
+
+(defun bb-agent-list-events-stop ()
+  "Stop following the thread list."
+  (interactive)
+  (when (process-live-p bb-agent-list--events-process)
+    (delete-process bb-agent-list--events-process))
+  (setq bb-agent-list--events-process nil
+        bb-agent-list--events-state 'stopped))
+
+
+;;; Commands
+
+(defun bb-agent-list--thread-id ()
+  "Return the thread on the current line."
+  (or (get-text-property (point) 'bb-agent-thread)
+      (user-error "No thread on this line")))
+
+(defun bb-agent-list--thread ()
+  "Return the alist of the thread on the current line."
+  (let ((id (bb-agent-list--thread-id)))
+    (seq-find (lambda (thread) (equal (alist-get 'id thread) id)) bb-agent-list--threads)))
+
+(defun bb-agent-list-open (other-window)
+  "Open the thread on the current line; with OTHER-WINDOW, in another window."
+  (interactive "P")
+  (if-let* ((group (get-text-property (point) 'bb-agent-group)))
+      (bb-agent-list-toggle-group group)
+    (bb-agent-thread-open (bb-agent-list--thread-id) other-window)))
+
+(defun bb-agent-list-open-other-window ()
+  "Open the thread on the current line in another window, as the GUI's split."
+  (interactive)
+  (bb-agent-thread-open (bb-agent-list--thread-id) t))
+
+(defun bb-agent-list-toggle-group (&optional group)
+  "Fold or unfold the GROUP heading on the current line."
+  (interactive)
+  (let ((group (or group (get-text-property (point) 'bb-agent-group) (user-error "No group here"))))
+    (setq bb-agent-list--collapsed (if (member group bb-agent-list--collapsed)
+                                       (delete group bb-agent-list--collapsed)
+                                     (cons group bb-agent-list--collapsed)))
+    (bb-agent-list-redraw)))
+
+(defun bb-agent-list-next ()
+  "Move to the next thread."
+  (interactive)
+  (let ((next (next-single-property-change (line-end-position) 'bb-agent-thread)))
+    (while (and next (not (get-text-property next 'bb-agent-thread)))
+      (setq next (next-single-property-change next 'bb-agent-thread)))
+    (if next (goto-char next) (message "No more threads"))))
+
+(defun bb-agent-list-previous ()
+  "Move to the previous thread."
+  (interactive)
+  (let ((previous (previous-single-property-change (line-beginning-position) 'bb-agent-thread)))
+    (while (and previous (> previous (point-min)) (not (get-text-property (1- previous) 'bb-agent-thread)))
+      (setq previous (previous-single-property-change previous 'bb-agent-thread)))
+    (if (and previous (> previous (point-min)))
+        (progn (goto-char (1- previous)) (beginning-of-line))
+      (message "No earlier threads"))))
+
+(defun bb-agent-list-next-attention ()
+  "Move to the next thread that waits for an answer or has unread news."
+  (interactive)
+  (let ((position (next-single-property-change (line-end-position) 'bb-agent-thread))
+        found)
+    (while (and position (not found))
+      (let* ((id (get-text-property position 'bb-agent-thread))
+             (thread (and id (seq-find (lambda (thread) (equal (alist-get 'id thread) id))
+                                       bb-agent-list--threads))))
+        (if (and thread (memq (bb-agent-list--status thread) '(waiting unread unread-error)))
+            (setq found position)
+          (setq position (next-single-property-change position 'bb-agent-thread)))))
+    (if found (goto-char found) (message "Nothing else needs you"))))
+
+(defun bb-agent-list--act (vow done-message)
+  "Report VOW with DONE-MESSAGE and refresh the list."
+  (let ((buffer (current-buffer)))
+    (bb-agent--action vow (lambda (_)
+                            (message "bb: %s" done-message)
+                            (bb-agent--schedule-refresh buffer)))))
+
+(defun bb-agent-list-toggle-pin ()
+  "Pin or unpin the thread on the current line."
+  (interactive)
+  (let ((thread (bb-agent-list--thread)))
+    (bb-agent-list--act (bb-agent--run "thread" (if (alist-get 'pinnedAt thread) "unpin" "pin")
+                                       (alist-get 'id thread))
+                        (if (alist-get 'pinnedAt thread) "unpinned" "pinned"))))
+
+(defun bb-agent-list-toggle-read ()
+  "Mark the thread on the current line read or unread."
+  (interactive)
+  (let ((thread (bb-agent-list--thread)))
+    (bb-agent-list--act (bb-agent--run "thread" (if (bb-agent-list--unread-p thread) "read" "unread")
+                                       (alist-get 'id thread))
+                        (if (bb-agent-list--unread-p thread) "marked read" "marked unread"))))
+
+(defun bb-agent-list-rename (title)
+  "Rename the thread on the current line to TITLE."
+  (interactive (list (read-string "Title: " (bb-agent-list--title (bb-agent-list--thread)))))
+  (bb-agent-list--act (bb-agent--run "thread" "update" (bb-agent-list--thread-id) "--title" title) "renamed"))
+
+(defun bb-agent-list-regenerate-title ()
+  "Let bb title the thread on the current line again."
+  (interactive)
+  (bb-agent-list--act (bb-agent--run "thread" "regenerate-title" (bb-agent-list--thread-id)) "retitled"))
+
+(defun bb-agent-list-archive ()
+  "Archive the thread on the current line, or unarchive it in the archived list."
+  (interactive)
+  (let ((thread (bb-agent-list--thread)))
+    (if bb-agent-list--archived
+        (bb-agent-list--act (bb-agent--run "thread" "unarchive" (alist-get 'id thread)) "unarchived")
+      (when (y-or-n-p (format "Archive %s? " (bb-agent-list--title thread)))
+        (bb-agent-list--act (bb-agent--run "thread" "archive" (alist-get 'id thread)) "archived")))))
+
+(defun bb-agent-list-delete ()
+  "Delete the thread on the current line permanently."
+  (interactive)
+  (let ((thread (bb-agent-list--thread)))
+    (when (yes-or-no-p (format "Delete %s permanently? " (bb-agent-list--title thread)))
+      (bb-agent-list--act (bb-agent--run "thread" "delete" (alist-get 'id thread) "--yes"
+                                         "--confirm-child-threads")
+                          "deleted"))))
+
+(defun bb-agent-list-copy-link ()
+  "Copy the GUI's link to the thread on the current line."
+  (interactive)
+  (let ((url (bb-agent--thread-url (bb-agent-list--thread))))
+    (kill-new url)
+    (message "Copied %s" url)))
+
+(defun bb-agent-list-respond ()
+  "Answer the pending approval or question of the thread on the current line."
+  (interactive)
+  (let ((buffer (bb-agent-thread-open (bb-agent-list--thread-id) t)))
+    (with-current-buffer buffer
+      (let ((deadline (+ (float-time) 10)))
+        (while (and (not bb-agent-thread--loaded) (< (float-time) deadline))
+          (accept-process-output nil 0.1)))
+      (bb-agent-thread-respond))))
+
+(defun bb-agent-list-toggle-archived ()
+  "Show archived threads, or the active ones again."
+  (interactive)
+  (setq bb-agent-list--archived (not bb-agent-list--archived))
+  (bb-agent--refresh-now (current-buffer)))
+
+(defun bb-agent-list-cycle-group ()
+  "Group the threads by nothing, project or machine, in turn."
+  (interactive)
+  (setq bb-agent-list-group-by (pcase bb-agent-list-group-by ('none 'project) ('project 'machine) (_ 'none)))
+  (message "bb: group by %s" bb-agent-list-group-by)
+  (bb-agent-list-redraw))
+
+(defun bb-agent-list-cycle-sort ()
+  "Sort the threads by update time, creation time or title; repeat to reverse."
+  (interactive)
+  (if (eq last-command this-command)
+      (setq bb-agent-list--descending (not bb-agent-list--descending))
+    (setq bb-agent-list-sort (pcase bb-agent-list-sort ('updated 'created) ('created 'title) (_ 'updated))
+          bb-agent-list--descending (not (eq bb-agent-list-sort 'title))))
+  (message "bb: sort by %s, %s" bb-agent-list-sort (if bb-agent-list--descending "descending" "ascending"))
+  (bb-agent-list-redraw))
+
+(defun bb-agent-list-search (query)
+  "Search the threads and messages for QUERY and open a result."
+  (interactive (list (read-string "Search threads: ")))
+  (let* ((output (vow-wait (bb-agent--run-json "thread" "search" query "--limit" "50")))
+         (results (append (mapcar (lambda (result) (cons "" result))
+                                  (bb-agent-timeline--get output 'active 'results))
+                          (mapcar (lambda (result) (cons " (archived)" result))
+                                  (bb-agent-timeline--get output 'archived 'results))))
+         (choices (mapcar (lambda (entry)
+                            (let ((thread (alist-get 'thread (cdr entry))))
+                              (cons (format "%s%s  [%s]" (bb-agent-list--title thread) (car entry)
+                                            (alist-get 'id thread))
+                                    (alist-get 'id thread))))
+                          results)))
+    (if (null choices)
+        (message "bb: nothing matches %s" query)
+      (bb-agent-thread-open (cdr (assoc (completing-read "Open: " choices nil t) choices))))))
+
+(defvar-keymap bb-agent-list-mode-map
+  :doc "Keymap of `bb-agent-list-mode'."
+  :parent special-mode-map
+  "RET" #'bb-agent-list-open
+  "o" #'bb-agent-list-open-other-window
+  "TAB" #'bb-agent-list-toggle-group
+  "n" #'bb-agent-list-next
+  "p" #'bb-agent-list-previous
+  "N" #'bb-agent-list-next-attention
+  "+" #'bb-agent-new-thread
+  "a" #'bb-agent-list-respond
+  "P" #'bb-agent-list-toggle-pin
+  "r" #'bb-agent-list-toggle-read
+  "R" #'bb-agent-list-rename
+  "T" #'bb-agent-list-regenerate-title
+  "D" #'bb-agent-list-archive
+  "X" #'bb-agent-list-delete
+  "w" #'bb-agent-list-copy-link
+  "s" #'bb-agent-list-search
+  "/" #'bb-agent-list-search
+  "A" #'bb-agent-list-toggle-archived
+  "O" #'bb-agent-list-cycle-group
+  "S" #'bb-agent-list-cycle-sort)
+
+(define-derived-mode bb-agent-list-mode special-mode "bb threads"
+  "Major mode that lists bb threads and follows their changes.
+\\{bb-agent-list-mode-map}"
+  (setq-local bb-agent--refresh-function #'bb-agent-list--refresh)
+  (setq-local revert-buffer-function (lambda (&rest _) (bb-agent--refresh-now (current-buffer))))
+  (setq-local mode-line-process '(:eval (bb-agent-list--mode-line)))
+  (setq-local truncate-lines t))
+
+(defun bb-agent-list ()
+  "List the bb threads and follow their changes."
+  (interactive)
+  (let ((buffer (get-buffer-create bb-agent-list-buffer-name)))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'bb-agent-list-mode)
+        (bb-agent-list-mode)))
+    (bb-agent-list-events-start)
+    (bb-agent--refresh-now buffer)
+    (pop-to-buffer-same-window buffer)
+    buffer))
+
+(provide 'bb-agent-list)
+
+;;; bb-agent-list.el ends here

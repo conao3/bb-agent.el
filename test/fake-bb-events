@@ -1,5 +1,20 @@
 #!/bin/sh
-# A stand-in for bb-events that prints a connected line, then waits.
-printf '%s\n' "$*" > "${BB_FAKE_DIR:?}/events-args"
-printf '%s\n' '{"Type":"connected","ServerUrl":"http://bb.example.test","Targets":[{"Kind":"thread-list"}],"Reconnected":false}'
-exec sleep 60
+# A stand-in for bb-events that prints canned lines and records its calls.
+dir="${BB_FAKE_DIR:?}"
+printf '%s\n' "$*" >> "$dir/events-calls"
+case "$1 $2" in
+  "--version ")
+    cat "$dir/events-version" 2>/dev/null || echo "0.3.0" ;;
+  "changes follow-changes")
+    printf '%s\n' '{"Type":"connected","ServerUrl":"http://bb.example.test","Targets":[{"Kind":"thread-list"}],"Reconnected":false}'
+    exec sleep 60 ;;
+  "threads follow-events")
+    printf '%s\n' '{"Type":"connected","ServerUrl":"http://bb.example.test","Targets":[{"Kind":"thread-detail"}],"Reconnected":false}'
+    cat "$dir/events.ndjson" 2>/dev/null
+    exec sleep 60 ;;
+  "interactions resolve-interaction")
+    echo '{"Id":"pint_1","ThreadId":"thr_1","Status":"resolving","Decision":"allow_for_session"}' ;;
+  *)
+    echo "fake-bb-events: unexpected arguments: $*" >&2
+    exit 252 ;;
+esac

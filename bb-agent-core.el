@@ -1,0 +1,300 @@
+;;; bb-agent-core.el --- Shared parts of bb-agent  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Naoya Yamashita
+
+;; Author: Naoya Yamashita <conao3@gmail.com>
+;; URL: https://github.com/conao3/bb-agent.el
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Options, the `bb' CLI and `bb-events' runners, and caches shared
+;; by the bb-agent buffers.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'json)
+(require 'seq)
+(require 'subr-x)
+(require 'vow)
+
+(defgroup bb-agent nil
+  "Follow and drive bb agent threads."
+  :group 'tools
+  :link '(url-link :tag "Github" "https://github.com/conao3/bb-agent.el"))
+
+(defcustom bb-agent-cli-command '("bb")
+  "Command that runs the bb CLI, as a program and its leading arguments."
+  :type '(repeat string))
+
+(defcustom bb-agent-events-command '("bb-events")
+  "Command that runs bb-events, as a program and its leading arguments."
+  :type '(repeat string))
+
+(defcustom bb-agent-refresh-delay 0.2
+  "Seconds to wait after a change notification before refreshing a buffer."
+  :type 'number)
+
+(defcustom bb-agent-change-functions nil
+  "Functions called with each change line from bb-events.
+Each function receives the line as an alist with symbol keys, such
+as `Type', `Entity', `Id', `Changes' and `Metadata'."
+  :type 'hook)
+
+(defconst bb-agent-events-minimum-version "0.3.0"
+  "Oldest bb-events that has every command bb-agent uses.")
+
+
+;;; Running commands
+
+(defun bb-agent--local-directory ()
+  "Return a local directory to run commands in."
+  (if (and (not (file-remote-p default-directory))
+           (file-directory-p default-directory))
+      default-directory
+    (expand-file-name "~/")))
+
+(defun bb-agent--run (&rest args)
+  "Run the bb CLI with ARGS and return a vow for its standard output."
+  (let ((default-directory (bb-agent--local-directory)))
+    (apply #'vow-process (car bb-agent-cli-command) (append (cdr bb-agent-cli-command) args))))
+
+(defun bb-agent--parse-json (string)
+  "Parse STRING as JSON into alists and lists."
+  (json-parse-string string
+                     :object-type 'alist
+                     :array-type 'list
+                     :null-object nil
+                     :false-object nil))
+
+(defun bb-agent--run-json (&rest args)
+  "Run the bb CLI with ARGS and `--json' and return a vow for the parsed output."
+  (vow-then (apply #'bb-agent--run (append args '("--json"))) #'bb-agent--parse-json))
+
+(defun bb-agent--run-events (&rest args)
+  "Run bb-events with ARGS and return a vow for its parsed one-line output."
+  (let ((default-directory (bb-agent--local-directory)))
+    (vow-then (apply #'vow-process (car bb-agent-events-command)
+                     (append (cdr bb-agent-events-command) args))
+              (lambda (output) (bb-agent--parse-json (string-trim output))))))
+
+(defun bb-agent--error-message (reason)
+  "Return a one-line message for the rejection REASON of a command."
+  (pcase reason
+    (`(vow-process-failed ,command ,_status ,code ,stderr)
+     (format "%s exited with %s: %s"
+             (string-join (seq-take command 3) " ")
+             code
+             (string-trim (car (last (split-string (string-trim (or stderr "")) "\n"))))))
+    (`(,symbol . ,data) (error-message-string (cons symbol data)))
+    (_ (format "%S" reason))))
+
+(defun bb-agent--report (reason)
+  "Show the rejection REASON of a command in the echo area.
+A buffer killed while it waited is not reported."
+  (unless (eq (car-safe reason) 'vow-buffer-killed)
+    (message "bb: %s" (bb-agent--error-message reason))))
+
+(defun bb-agent--with-text-file (text function)
+  "Write TEXT to a private temporary file and call FUNCTION with its name.
+FUNCTION returns a vow.  The file is deleted when the vow settles."
+  (let ((file (make-temp-file "bb-agent-")))
+    (set-file-modes file #o600)
+    (let ((coding-system-for-write 'utf-8-unix))
+      (with-temp-file file
+        (insert text)))
+    (vow-finally (funcall function file)
+                 (lambda () (ignore-errors (delete-file file))))))
+
+(defun bb-agent--action (vow done)
+  "Report the outcome of VOW: call DONE with its value, or show its error."
+  (vow-catch (vow-then vow done) #'bb-agent--report))
+
+
+;;; Line processes
+
+(defun bb-agent--split-lines (pending chunk)
+  "Split PENDING followed by CHUNK into complete lines.
+Return (LINES . REST), where LINES are the complete lines in order
+and REST is the text after the last newline."
+  (let* ((text (concat pending chunk))
+         (parts (split-string text "\n")))
+    (cons (butlast parts) (car (last parts)))))
+
+(defun bb-agent--start-lines (name args on-record on-exit)
+  "Run bb-events with ARGS as process NAME and call ON-RECORD per output line.
+ON-RECORD receives each line parsed as an alist; a line that does not
+parse is skipped.  ON-EXIT is called with the process status text when
+the process ends.  Return the process, or a string that explains why
+it could not start."
+  (condition-case err
+      (let ((default-directory (bb-agent--local-directory)))
+        (make-process
+         :name name
+         :command (append bb-agent-events-command args)
+         :buffer nil
+         :stderr (get-buffer-create (format " *%s stderr*" name))
+         :connection-type 'pipe
+         :noquery t
+         :filter
+         (lambda (process chunk)
+           (let ((split (bb-agent--split-lines (or (process-get process 'bb-agent-pending) "") chunk)))
+             (process-put process 'bb-agent-pending (cdr split))
+             (dolist (line (car split))
+               (unless (string-empty-p (string-trim line))
+                 (condition-case err
+                     (funcall on-record (bb-agent--parse-json line))
+                   (json-error (message "bb: ignored a bb-events line: %s" (error-message-string err)))
+                   (error (message "bb: handling a bb-events line failed: %s"
+                                   (error-message-string err))))))))
+         :sentinel
+         (lambda (process event)
+           (unless (process-live-p process)
+             (funcall on-exit (string-trim event))))))
+    (error (format "%s: %s" (car bb-agent-events-command) (error-message-string err)))))
+
+(defvar bb-agent--events-version-checked nil
+  "Non-nil once bb-events was found to be new enough.")
+
+(defun bb-agent--version< (a b)
+  "Return non-nil when the version string A is older than B."
+  (version-list-< (version-to-list a) (version-to-list b)))
+
+(defun bb-agent-check-events-version ()
+  "Signal an error unless bb-events is installed and new enough."
+  (unless bb-agent--events-version-checked
+    (let ((version (condition-case nil
+                       (string-trim
+                        (with-output-to-string
+                          (let ((default-directory (bb-agent--local-directory)))
+                            (apply #'call-process (car bb-agent-events-command) nil standard-output nil
+                                   (append (cdr bb-agent-events-command) '("--version"))))))
+                     (error nil))))
+      (cond
+       ((or (null version) (not (string-match-p "\\`[0-9]+\\(?:\\.[0-9]+\\)*\\'" version)))
+        (user-error "Cannot run bb-events; install it and set `bb-agent-events-command'"))
+       ((bb-agent--version< version bb-agent-events-minimum-version)
+        (user-error "The bb-events %s is too old; bb-agent needs %s or newer"
+                    version bb-agent-events-minimum-version))
+       (t (setq bb-agent--events-version-checked t))))))
+
+
+;;; Refreshing buffers
+
+(defvar-local bb-agent--refresh-function nil
+  "Function that refreshes the current buffer and returns a vow.")
+
+(defvar-local bb-agent--refresh-timer nil
+  "Timer of the pending refresh of the current buffer.")
+
+(defvar-local bb-agent--refresh-running nil
+  "Non-nil while a refresh of the current buffer runs.")
+
+(defvar-local bb-agent--refresh-again nil
+  "Non-nil when the current buffer needs another refresh after this one.")
+
+(defun bb-agent--refresh-now (buffer)
+  "Refresh BUFFER, or mark it to refresh again if a refresh runs."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq bb-agent--refresh-timer nil)
+      (if bb-agent--refresh-running
+          (setq bb-agent--refresh-again t)
+        (setq bb-agent--refresh-running t
+              bb-agent--refresh-again nil)
+        (vow-finally
+         (vow-catch (funcall bb-agent--refresh-function) #'bb-agent--report)
+         (lambda ()
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer
+               (setq bb-agent--refresh-running nil)
+               (when bb-agent--refresh-again
+                 (bb-agent--refresh-now buffer))))))))))
+
+(defun bb-agent--schedule-refresh (buffer &optional delay)
+  "Refresh BUFFER after DELAY or `bb-agent-refresh-delay', once."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (unless bb-agent--refresh-timer
+        (setq bb-agent--refresh-timer
+              (run-with-timer (or delay bb-agent-refresh-delay) nil
+                              #'bb-agent--refresh-now buffer))))))
+
+
+;;; Caches
+
+(defvar bb-agent--cache (make-hash-table :test #'equal)
+  "Cached CLI outputs, keyed by the arguments.")
+
+(defun bb-agent--cached-json (&rest args)
+  "Return the parsed output of the bb CLI ARGS, from the cache when present.
+The call waits for the CLI, so use it in interactive commands only."
+  (or (gethash args bb-agent--cache)
+      (puthash args (vow-wait (apply #'bb-agent--run-json args)) bb-agent--cache)))
+
+(defun bb-agent-clear-cache ()
+  "Forget the cached projects, machines and providers."
+  (interactive)
+  (clrhash bb-agent--cache))
+
+(defun bb-agent--projects ()
+  "Return the bb projects."
+  (bb-agent--cached-json "project" "list"))
+
+(defun bb-agent--machines ()
+  "Return the bb machines."
+  (bb-agent--cached-json "machine" "list"))
+
+(defun bb-agent--providers ()
+  "Return the enabled bb providers."
+  (bb-agent--cached-json "provider" "list"))
+
+(defun bb-agent--provider-models (provider-id)
+  "Return the models of PROVIDER-ID."
+  (bb-agent--cached-json "provider" "models" provider-id))
+
+(defun bb-agent--name-of (id items)
+  "Return the name of the item with ID among ITEMS, or ID."
+  (or (alist-get 'name (seq-find (lambda (item) (equal (alist-get 'id item) id)) items)) id))
+
+(defun bb-agent--short-machine (name)
+  "Return the short form of the machine NAME, as the GUI's badge shows it."
+  (if (and (stringp name) (string-match "\\`conao-nixos-\\(.+\\)\\'" name))
+      (match-string 1 name)
+    (or name "")))
+
+(defun bb-agent--local-machine ()
+  "Return the name of the bb machine that runs this Emacs, or nil."
+  (seq-find (lambda (name) (equal name (system-name)))
+            (mapcar (lambda (machine) (alist-get 'name machine)) (bb-agent--machines))))
+
+(defun bb-agent--server-url ()
+  "Return the bb server URL that the bb CLI uses."
+  (or (getenv "BB_SERVER_URL")
+      (let ((file (expand-file-name "~/.bb/config.json")))
+        (when (file-readable-p file)
+          (alist-get 'serverUrl (bb-agent--parse-json
+                                 (with-temp-buffer (insert-file-contents file) (buffer-string))))))
+      "http://127.0.0.1:38886"))
+
+(defun bb-agent--thread-url (thread)
+  "Return the GUI's link to THREAD, an alist from `bb thread show'."
+  (format "%s/projects/%s/threads/%s" (string-trim-right (bb-agent--server-url) "/")
+          (alist-get 'projectId thread) (alist-get 'id thread)))
+
+(provide 'bb-agent-core)
+
+;;; bb-agent-core.el ends here

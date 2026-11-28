@@ -19,18 +19,28 @@ copy_file_argument() {
 case "$1 $2 $3" in
   "project list --json")
     echo '[{"id":"proj_1","name":"demo"}]' ;;
-  "thread list --json")
-    echo '[{"id":"thr_1","title":"Older thread","status":"idle","projectId":"proj_1","updatedAt":1000,"hasPendingInteraction":false},{"id":"thr_2","title":"Newer thread","status":"active","projectId":"proj_1","updatedAt":2000,"hasPendingInteraction":true}]' ;;
-  "thread log "*)
-    cat "$dir/log" ;;
-  "thread interactions list")
-    echo '[{"id":"pint_1","status":"pending","payload":{"kind":"approval","subject":{"kind":"command","command":"curl -sI https://example.test"},"reason":"Fetch headers"}},{"id":"pint_0","status":"resolved","payload":{"kind":"approval"}}]' ;;
-  "thread interactions approve" | "thread interactions deny")
+  "machine list --json")
+    echo '[{"id":"host_1","name":"host-a","status":"connected"},{"id":"host_2","name":"host-b","status":"connected"}]' ;;
+  "provider list --json")
+    echo '[{"id":"claude-code","name":"Claude Code","reasoningLevels":[{"id":"low","label":"Low"},{"id":"high","label":"High"}]}]' ;;
+  "provider models claude-code")
+    echo '[{"id":"claude-haiku-5-5","displayName":"Haiku 5.5"}]' ;;
+  "thread list --json" | "thread list --archived")
+    echo '[{"id":"thr_1","title":"Older thread","status":"idle","projectId":"proj_1","environmentHostId":"host_1","providerId":"claude-code","updatedAt":1000,"createdAt":900,"lastReadAt":1000,"latestAttentionAt":900,"runtime":{"displayStatus":"idle"},"activity":{}},{"id":"thr_2","title":"Newer thread","status":"active","projectId":"proj_1","environmentHostId":"host_2","providerId":"claude-code","updatedAt":2000,"createdAt":1900,"hasPendingInteraction":true,"runtime":{"displayStatus":"active"},"activity":{}}]' ;;
+  "thread show "*)
+    if [ -f "$dir/show.json" ]; then cat "$dir/show.json"; else
+      echo '{"thread":{"id":"thr_1","title":"Older thread","status":"idle","projectId":"proj_1","providerId":"claude-code"},"environment":{"id":"env_1","hostId":"host_1","branchName":"feature","isWorktree":false,"path":"/work/demo"}}'
+    fi ;;
+  "thread context "*)
+    echo '{"usage":{"snapshot":{"usedTokens":20000,"contextWindowTokens":200000}}}' ;;
+  "thread read "* | "thread stop "* | "thread archive "*)
+    echo '{"ok":true}' ;;
+  "thread interactions approve" | "thread interactions deny" | "thread interactions answer" | "thread interactions grant")
     echo '{"ok":true}' ;;
   "thread tell "*)
     copy_file_argument message --message-file "$@"
-    echo '{"ok":true}' ;;
-  "thread spawn --project")
+    echo '{"threadId":"thr_1","delivery":"sent"}' ;;
+  "thread spawn --prompt-file")
     copy_file_argument prompt --prompt-file "$@"
     echo '{"id":"thr_new","title":"New thread"}' ;;
   *)

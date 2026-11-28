@@ -1,0 +1,756 @@
+;;; bb-agent-thread.el --- The bb thread buffer  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Naoya Yamashita
+
+;; Author: Naoya Yamashita <conao3@gmail.com>
+;; URL: https://github.com/conao3/bb-agent.el
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; A buffer that shows one bb thread as the GUI's conversation view
+;; does, and follows it live: `bb-events threads follow-events' pushes
+;; every event, and the buffer redraws the timeline without moving
+;; point.  Pending approvals and questions appear as cards with
+;; buttons.  The composer below the conversation sends messages.
+
+;;; Code:
+
+(require 'bb-agent-core)
+(require 'bb-agent-timeline)
+(require 'bb-agent-compose)
+
+(declare-function term-char-mode "term")
+
+(defcustom bb-agent-thread-redraw-delay 0.05
+  "Seconds to collect events before the thread buffer redraws."
+  :type 'number
+  :group 'bb-agent)
+
+(defcustom bb-agent-thread-mark-read t
+  "Non-nil means opening a thread marks it read, as the GUI does."
+  :type 'boolean
+  :group 'bb-agent)
+
+(defvar-local bb-agent-thread-id nil
+  "Id of the thread that the current buffer shows.")
+
+(defvar-local bb-agent-thread--timeline nil
+  "The timeline of the current thread buffer.")
+
+(defvar-local bb-agent-thread--meta nil
+  "The output of `bb thread show --json' for the current thread.")
+
+(defvar-local bb-agent-thread--queue nil
+  "Queued messages of the current thread, from `bb thread queue list'.")
+
+(defvar-local bb-agent-thread--context nil
+  "The context window usage of the current thread, as (USED . TOTAL).")
+
+(defvar-local bb-agent-thread--process nil
+  "The bb-events process that follows the current thread.")
+
+(defvar-local bb-agent-thread--connection 'connecting
+  "State of the event stream: `connecting', `live', `reconnecting' or a string.")
+
+(defvar-local bb-agent-thread--redraw-timer nil
+  "Timer of the pending redraw.")
+
+(defvar-local bb-agent-thread--tick-timer nil
+  "Timer that redraws elapsed times while a turn runs.")
+
+(defvar-local bb-agent-thread--loaded nil
+  "Non-nil once the first events of the thread arrived.")
+
+(defun bb-agent-thread--buffers (thread-id)
+  "Return the live thread buffers that show THREAD-ID."
+  (seq-filter (lambda (buffer)
+                (equal (buffer-local-value 'bb-agent-thread-id buffer) thread-id))
+              (buffer-list)))
+
+(defun bb-agent-thread-buffer (thread-id)
+  "Return the thread buffer of THREAD-ID, or nil."
+  (seq-find (lambda (buffer)
+              (eq (buffer-local-value 'major-mode buffer) 'bb-agent-thread-mode))
+            (bb-agent-thread--buffers thread-id)))
+
+(defun bb-agent-thread--title ()
+  "Return the title of the current thread."
+  (or (and bb-agent-thread--timeline (bb-agent-timeline-title bb-agent-thread--timeline))
+      (alist-get 'title (alist-get 'thread bb-agent-thread--meta))
+      (alist-get 'titleFallback (alist-get 'thread bb-agent-thread--meta))
+      bb-agent-thread-id))
+
+(defun bb-agent-thread-running-p (thread-id)
+  "Return non-nil when the thread THREAD-ID runs a turn."
+  (let ((buffer (bb-agent-thread-buffer thread-id)))
+    (if buffer
+        (with-current-buffer buffer
+          (or (and bb-agent-thread--timeline (bb-agent-timeline-running-p bb-agent-thread--timeline))
+              (member (alist-get 'status (alist-get 'thread bb-agent-thread--meta))
+                      '("active" "starting"))))
+      nil)))
+
+
+;;; Drawing
+
+(defun bb-agent-thread--anchor-at (position)
+  "Return (ANCHOR . OFFSET) for POSITION, the item and the offset in it."
+  (when-let* ((anchor (get-text-property position 'bb-agent-anchor)))
+    (let ((start (or (previous-single-property-change (1+ position) 'bb-agent-anchor) (point-min))))
+      (cons anchor (- position start)))))
+
+(defun bb-agent-thread--find-anchor (anchor)
+  "Return the start of ANCHOR in the buffer, or nil."
+  (let ((position (point-min)) found)
+    (while (and (not found) position (< position (point-max)))
+      (if (equal (get-text-property position 'bb-agent-anchor) anchor)
+          (setq found position)
+        (setq position (next-single-property-change position 'bb-agent-anchor))))
+    found))
+
+(defun bb-agent-thread--save-places ()
+  "Return the positions of point and the windows on this buffer."
+  (let ((at-end (= (point) (point-max))))
+    (list :point (unless at-end (bb-agent-thread--anchor-at (point)))
+          :at-end at-end
+          :windows (mapcar (lambda (window)
+                             (list window
+                                   (= (window-point window) (point-max))
+                                   (bb-agent-thread--anchor-at (window-point window))
+                                   (bb-agent-thread--anchor-at (window-start window))))
+                           (get-buffer-window-list (current-buffer) nil t)))))
+
+(defun bb-agent-thread--restore (place)
+  "Return the position of PLACE, an (ANCHOR . OFFSET), or nil."
+  (when-let* ((start (and place (bb-agent-thread--find-anchor (car place)))))
+    (min (point-max) (+ start (cdr place)))))
+
+(defun bb-agent-thread--restore-places (places)
+  "Restore point and the windows from PLACES."
+  (goto-char (if (plist-get places :at-end)
+                 (point-max)
+               (or (bb-agent-thread--restore (plist-get places :point)) (point-max))))
+  (dolist (window-place (plist-get places :windows))
+    (pcase-let ((`(,window ,at-end ,point ,start) window-place))
+      (when (window-live-p window)
+        (set-window-point window (if at-end (point-max)
+                                   (or (bb-agent-thread--restore point) (point-max))))
+        (if at-end
+            (with-selected-window window
+              (save-excursion (goto-char (point-max)) (recenter -1)))
+          (when-let* ((position (bb-agent-thread--restore start)))
+            (set-window-start window position t)))))))
+
+(defun bb-agent-thread-redraw ()
+  "Redraw the current thread buffer, keeping point and the windows in place."
+  (interactive)
+  (setq bb-agent-thread--redraw-timer nil)
+  (let ((places (bb-agent-thread--save-places))
+        (inhibit-read-only t))
+    (erase-buffer)
+    (cond
+     ((stringp bb-agent-thread--connection)
+      (insert (propertize (format "Cannot follow this thread: %s\n" bb-agent-thread--connection)
+                          'face 'bb-agent-failed)))
+     ((not bb-agent-thread--loaded)
+      (insert (propertize "Loading…\n" 'face 'shadow))))
+    (when bb-agent-thread--timeline
+      (bb-agent-timeline-insert bb-agent-thread--timeline))
+    (when bb-agent-thread--queue
+      (bb-agent-thread--insert-queue bb-agent-thread--queue))
+    (when (alist-get 'archivedAt (alist-get 'thread bb-agent-thread--meta))
+      (insert "\n" (propertize "  This thread is archived.  Press U to unarchive it.\n" 'face 'shadow)))
+    (bb-agent-thread--restore-places places))
+  (bb-agent-thread--update-tick))
+
+(defun bb-agent-thread--title-of (meta)
+  "Return the title in META, the output of `bb thread show'."
+  (let ((thread (alist-get 'thread meta)))
+    (or (alist-get 'title thread) (alist-get 'titleFallback thread))))
+
+(defun bb-agent-thread--queue-text (entry)
+  "Return the text of the queued message ENTRY."
+  (string-join (delq nil (mapcar (lambda (part) (alist-get 'text part)) (alist-get 'content entry))) " "))
+
+(defun bb-agent-thread--insert-queue (queue)
+  "Insert the queued messages QUEUE as a card with buttons, as the GUI does."
+  (insert "\n" (propertize (format "  Queued (%d)" (length queue)) 'face 'bb-agent-attention) "\n")
+  (dolist (entry queue)
+    (let ((waiting (bb-agent-timeline--get entry 'waitingOn 'reason)))
+      (bb-agent-timeline--insert-body
+       (format "%s%s%s" (truncate-string-to-width (bb-agent-thread--queue-text entry) 80 nil nil "…")
+               (if (alist-get 'sendAt entry) (format "  (at %s)" (alist-get 'sendAt entry)) "")
+               (if waiting (format "  — waiting: %s" waiting) ""))
+       'default)
+      (insert "    ")
+      (dolist (button '(("Send now" . send) ("Steer now" . steer) ("Delete" . delete)))
+        (insert-text-button (format "[%s]" (car button))
+                            'action (let ((id (alist-get 'id entry)) (op (cdr button)))
+                                      (lambda (_) (bb-agent-thread--timeline-action 'queue id op)))
+                            'follow-link t)
+        (insert " "))
+      (insert "\n"))))
+
+(defun bb-agent-thread--queue-action (message-id op)
+  "Run OP (`send', `steer' or `delete') on the queued MESSAGE-ID."
+  (let ((id (bb-agent-thread--id)))
+    (bb-agent--action
+     (pcase op
+       ('send (bb-agent--run "thread" "queue" "send" id message-id))
+       ('steer (bb-agent--run "thread" "queue" "send" id message-id "--mode" "steer"))
+       (_ (bb-agent--run "thread" "queue" "delete" id message-id)))
+     (lambda (_)
+       (message "bb: %s" (pcase op ('send "sent") ('steer "steered") (_ "deleted")))
+       (bb-agent-thread--refresh-meta)))))
+
+(defun bb-agent-thread--schedule-redraw ()
+  "Redraw the current buffer soon, once."
+  (unless bb-agent-thread--redraw-timer
+    (let ((buffer (current-buffer)))
+      (setq bb-agent-thread--redraw-timer
+            (run-with-timer bb-agent-thread-redraw-delay nil
+                            (lambda ()
+                              (when (buffer-live-p buffer)
+                                (with-current-buffer buffer
+                                  (bb-agent-thread-redraw)))))))))
+
+(defun bb-agent-thread--update-tick ()
+  "Redraw every second while a turn runs, for the elapsed times."
+  (let ((running (and bb-agent-thread--timeline (bb-agent-timeline-running-p bb-agent-thread--timeline))))
+    (cond
+     ((and running (not bb-agent-thread--tick-timer))
+      (let ((buffer (current-buffer)))
+        (setq bb-agent-thread--tick-timer
+              (run-with-timer 1 1 (lambda ()
+                                    (when (buffer-live-p buffer)
+                                      (with-current-buffer buffer
+                                        (when (get-buffer-window buffer t)
+                                          (bb-agent-thread--schedule-redraw)))))))))
+     ((and (not running) bb-agent-thread--tick-timer)
+      (cancel-timer bb-agent-thread--tick-timer)
+      (setq bb-agent-thread--tick-timer nil)))))
+
+(defun bb-agent-thread--header ()
+  "Return the header line of a thread buffer."
+  (let* ((thread (alist-get 'thread bb-agent-thread--meta))
+         (environment (alist-get 'environment bb-agent-thread--meta))
+         (pull (bb-agent-timeline--get environment 'pullRequest 'pullRequest))
+         (running (and bb-agent-thread--timeline (bb-agent-timeline-running-p bb-agent-thread--timeline)))
+         (pending (and bb-agent-thread--timeline
+                       (bb-agent-timeline-pending-interactions bb-agent-thread--timeline))))
+    (string-join
+     (delq nil
+           (list (concat " " (propertize (or (bb-agent-thread--title) "") 'face 'bold))
+                 (cond (pending (propertize "waiting for you (a)" 'face 'bb-agent-attention))
+                       (running (propertize "working (s: stop)" 'face 'bb-agent-running))
+                       (t (or (alist-get 'status thread) "")))
+                 (alist-get 'providerId thread)
+                 (when-let* ((branch (alist-get 'branchName environment))) (format "⎇ %s" branch))
+                 (when pull (format "PR #%s %s" (alist-get 'number pull) (or (alist-get 'state pull) "")))
+                 (when (and bb-agent-thread--context (numberp (car bb-agent-thread--context))
+                            (numberp (cdr bb-agent-thread--context)) (> (cdr bb-agent-thread--context) 0))
+                   (format "context %d%%" (round (* 100.0 (/ (float (car bb-agent-thread--context))
+                                                            (cdr bb-agent-thread--context))))))
+                 (pcase bb-agent-thread--connection
+                   ('live nil)
+                   ('connecting "connecting")
+                   ('reconnecting (propertize "reconnecting" 'face 'warning))
+                   (other (propertize (format "%s" other) 'face 'error)))))
+     "  ·  ")))
+
+
+;;; Following the thread
+
+(defun bb-agent-thread--on-record (buffer record)
+  "Handle the bb-events RECORD for the thread BUFFER."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (pcase (alist-get 'Type record)
+        ("event"
+         (setq bb-agent-thread--loaded t)
+         (bb-agent-timeline-apply bb-agent-thread--timeline (alist-get 'Event record))
+         (bb-agent-thread--schedule-redraw))
+        ("connected"
+         (setq bb-agent-thread--connection 'live)
+         (when (alist-get 'Reconnected record)
+           (bb-agent-thread--refresh-meta))
+         (force-mode-line-update))
+        ("disconnected"
+         (setq bb-agent-thread--connection 'reconnecting)
+         (force-mode-line-update))
+        ("changed"
+         (bb-agent-thread--refresh-meta))
+        ("error"
+         (setq bb-agent-thread--connection (format "%s" (or (alist-get 'Message record) "error")))
+         (bb-agent-thread--schedule-redraw))))))
+
+(defun bb-agent-thread--start (buffer)
+  "Start following the thread of BUFFER from its last event."
+  (with-current-buffer buffer
+    (when (process-live-p bb-agent-thread--process)
+      (delete-process bb-agent-thread--process))
+    (let ((process (bb-agent--start-lines
+                    (format "bb-events %s" bb-agent-thread-id)
+                    (list "threads" "follow-events" "--thread-id" bb-agent-thread-id
+                          "--after-seq" (number-to-string
+                                         (bb-agent-timeline-last-seq bb-agent-thread--timeline)))
+                    (lambda (record) (bb-agent-thread--on-record buffer record))
+                    (lambda (status)
+                      (when (buffer-live-p buffer)
+                        (with-current-buffer buffer
+                          (unless (stringp bb-agent-thread--connection)
+                            (setq bb-agent-thread--connection (format "bb-events stopped (%s)" status)))
+                          (bb-agent-thread--schedule-redraw)))))))
+      (if (stringp process)
+          (setq bb-agent-thread--connection process)
+        (setq bb-agent-thread--process process
+              bb-agent-thread--connection 'connecting)))))
+
+(defun bb-agent-thread--refresh-meta ()
+  "Fetch the thread's details for the header line, once at a time."
+  (bb-agent--schedule-refresh (current-buffer)))
+
+(vow-defun bb-agent-thread--fetch-meta ()
+  "Fetch `bb thread show' and the context usage of the current thread."
+  (let* ((id bb-agent-thread-id)
+         (meta (vow-await (bb-agent--run-json "thread" "show" id))))
+    (setq bb-agent-thread--meta meta)
+    (rename-buffer (bb-agent-thread--buffer-name (bb-agent-thread--title) id) t)
+    (when-let* ((compose (bb-agent-compose--find id)))
+      (with-current-buffer compose
+        (rename-buffer (format "*bb compose: %s*" (truncate-string-to-width (or (bb-agent-thread--title-of meta) id) 50 nil nil "…")) t)))
+    (setq bb-agent-thread--queue
+          (when (> (or (alist-get 'queuedMessageCount (alist-get 'thread meta)) 0) 0)
+            (condition-case nil (vow-await (bb-agent--run-json "thread" "queue" "list" id)) (error nil))))
+    (force-mode-line-update)
+    (let ((context (condition-case nil
+                       (vow-await (bb-agent--run-json "thread" "context" id))
+                     (error nil))))
+      (let ((snapshot (bb-agent-timeline--get context 'usage 'snapshot)))
+        (setq bb-agent-thread--context (cons (alist-get 'usedTokens snapshot)
+                                             (alist-get 'contextWindowTokens snapshot)))))
+    (force-mode-line-update)
+    (bb-agent-thread--schedule-redraw)))
+
+(defun bb-agent-thread--buffer-name (title id)
+  "Return the name of the buffer of the thread ID titled TITLE."
+  (format "*bb: %s*" (truncate-string-to-width (or title id) 60 nil nil "…")))
+
+(defun bb-agent-thread--kill ()
+  "Stop following the thread when its buffer is killed."
+  (when (process-live-p bb-agent-thread--process)
+    (delete-process bb-agent-thread--process))
+  (dolist (timer (list bb-agent-thread--redraw-timer bb-agent-thread--tick-timer))
+    (when timer (cancel-timer timer))))
+
+
+;;; Folding and moving
+
+(defun bb-agent-thread-toggle-fold ()
+  "Open or close the item at point."
+  (interactive)
+  (let ((key (get-text-property (line-beginning-position) 'bb-agent-fold)))
+    (if (not key)
+        (message "Nothing to fold here")
+      (bb-agent-timeline-toggle key (get-text-property (line-beginning-position) 'bb-agent-fold-default))
+      (bb-agent-thread-redraw))))
+
+(defun bb-agent-thread-toggle-all ()
+  "Open every item, or close them all when one is open."
+  (interactive)
+  (let ((keys nil) (any-open nil) (position (point-min)))
+    (while (and position (< position (point-max)))
+      (when-let* ((key (get-text-property position 'bb-agent-fold)))
+        (unless (member key keys)
+          (push key keys)
+          (when (bb-agent-timeline-open-p key (get-text-property position 'bb-agent-fold-default))
+            (setq any-open t))))
+      (setq position (next-single-property-change position 'bb-agent-fold)))
+    (dolist (key keys)
+      (puthash key (if any-open 'closed 'open) (bb-agent-timeline--folds)))
+    (bb-agent-thread-redraw)))
+
+(defun bb-agent-thread--move (property direction)
+  "Move to the next line with PROPERTY in DIRECTION, 1 or -1."
+  (let ((start (if (> direction 0) (line-end-position) (line-beginning-position)))
+        found)
+    (save-excursion
+      (goto-char start)
+      (while (and (not found)
+                  (if (> direction 0) (not (eobp)) (not (bobp))))
+        (forward-line direction)
+        (when (and (get-text-property (line-beginning-position) property)
+                   (or (not (eq property 'bb-agent-user-message))
+                       (get-text-property (line-beginning-position) 'bb-agent-fold)))
+          (setq found (line-beginning-position)))))
+    (if found (goto-char found) (message "No more items"))))
+
+(defun bb-agent-thread-next-item ()
+  "Move to the next foldable item."
+  (interactive)
+  (bb-agent-thread--move 'bb-agent-fold 1))
+
+(defun bb-agent-thread-previous-item ()
+  "Move to the previous foldable item."
+  (interactive)
+  (bb-agent-thread--move 'bb-agent-fold -1))
+
+(defun bb-agent-thread-next-message ()
+  "Move to the next user message."
+  (interactive)
+  (bb-agent-thread--move 'bb-agent-user-message 1))
+
+(defun bb-agent-thread-previous-message ()
+  "Move to the previous user message."
+  (interactive)
+  (bb-agent-thread--move 'bb-agent-user-message -1))
+
+
+;;; Approvals and questions
+
+(defun bb-agent-thread--interaction (id)
+  "Return the interaction alist ID of the current thread."
+  (when-let* ((item (gethash id (bb-agent-timeline-index bb-agent-thread--timeline))))
+    (bb-agent-item-data item)))
+
+(defun bb-agent-thread--resolve (interaction-id decision)
+  "Answer the approval INTERACTION-ID of the current thread with DECISION."
+  (let* ((id bb-agent-thread-id)
+         (interaction (bb-agent-thread--interaction interaction-id))
+         (subject-kind (bb-agent-timeline--get interaction 'payload 'subject 'kind))
+         (label (bb-agent-timeline--interaction-title interaction)))
+    (bb-agent--action
+     (cond
+      ((equal subject-kind "permission_grant")
+       (if (equal decision "deny")
+           (bb-agent--run "thread" "interactions" "deny" interaction-id id)
+         (bb-agent--run "thread" "interactions" "grant" interaction-id id
+                        "--scope" (if (equal decision "allow_for_session") "session" "turn"))))
+      ((equal decision "allow_once") (bb-agent--run "thread" "interactions" "approve" interaction-id id))
+      ((equal decision "deny") (bb-agent--run "thread" "interactions" "deny" interaction-id id))
+      (t (bb-agent--run-events "interactions" "resolve-interaction" "--thread-id" id
+                               "--interaction-id" interaction-id "--decision" decision)))
+     (lambda (_) (message "bb: %s: %s" (pcase decision
+                                         ("allow_once" "allowed once")
+                                         ("allow_for_session" "allowed for this session")
+                                         (_ "denied"))
+                          (car (split-string label "\n")))))))
+
+(defun bb-agent-thread--read-answer (question)
+  "Read the answer to QUESTION and return its arguments for `bb ... answer'."
+  (let* ((id (alist-get 'id question))
+         (prompt (format "%s: " (or (alist-get 'shortLabel question)
+                                  (truncate-string-to-width (alist-get 'prompt question) 60 nil nil "…"))))
+         (options (mapcar (lambda (option) (cons (alist-get 'label option) (alist-get 'value option)))
+                          (alist-get 'options question)))
+         (other "Other…"))
+    (cond
+     ((null options)
+      (list "--text" (format "%s=%s" id (read-string prompt))))
+     ((eq (alist-get 'multiSelect question) t)
+      (let ((choices (completing-read-multiple prompt (mapcar #'car options) nil t)))
+        (mapcan (lambda (label) (list "--choice" (format "%s=%s" id (cdr (assoc label options)))))
+                choices)))
+     (t
+      (let ((choice (completing-read prompt (append (mapcar #'car options)
+                                                    (when (alist-get 'allowFreeText question) (list other)))
+                                     nil t)))
+        (if (equal choice other)
+            (list "--text" (format "%s=%s" id (read-string "Answer: ")))
+          (list "--choice" (format "%s=%s" id (cdr (assoc choice options))))))))))
+
+(defun bb-agent-thread--answer (interaction-id)
+  "Answer the questions of INTERACTION-ID in the current thread."
+  (let* ((id bb-agent-thread-id)
+         (interaction (bb-agent-thread--interaction interaction-id))
+         (args (mapcan #'bb-agent-thread--read-answer
+                       (bb-agent-timeline--get interaction 'payload 'questions))))
+    (bb-agent--action
+     (apply #'bb-agent--run "thread" "interactions" "answer" interaction-id id args)
+     (lambda (_) (message "bb: answered")))))
+
+(defun bb-agent-thread--timeline-action (action interaction-id &rest args)
+  "Run the timeline button ACTION for INTERACTION-ID with ARGS."
+  (pcase action
+    ('queue (bb-agent-thread--queue-action interaction-id (car args)))
+    ('resolve (bb-agent-thread--resolve interaction-id (car args)))
+    ('answer (bb-agent-thread--answer interaction-id))))
+
+(defun bb-agent-thread-respond ()
+  "Answer the pending approval or question of the current thread."
+  (interactive)
+  (let* ((pending (bb-agent-timeline-pending-interactions bb-agent-thread--timeline))
+         (item (or (car pending) (user-error "Nothing is waiting for an answer")))
+         (interaction (bb-agent-item-data item))
+         (actions (bb-agent-timeline--interaction-actions interaction)))
+    (if (equal (bb-agent-timeline--get interaction 'payload 'kind) "user_question")
+        (bb-agent-thread--answer (alist-get 'id interaction))
+      (let* ((label (bb-agent-timeline--interaction-title interaction))
+             (choice (completing-read (format "%s: " (car (split-string label "\n")))
+                                      (mapcar #'car actions) nil t)))
+        (apply #'bb-agent-thread--timeline-action (cdr (assoc choice actions)))))))
+
+
+;;; Thread actions
+
+(defun bb-agent-thread--id ()
+  "Return the id of the current thread."
+  (or bb-agent-thread-id (user-error "Not in a bb thread buffer")))
+
+(defun bb-agent-thread-stop ()
+  "Stop the turn that the thread runs."
+  (interactive)
+  (let ((id (bb-agent-thread--id)))
+    (bb-agent--action (bb-agent--run "thread" "stop" id) (lambda (_) (message "bb: stopped")))))
+
+(defun bb-agent-thread-retry ()
+  "Retry the failed turn of the thread."
+  (interactive)
+  (bb-agent--action (bb-agent--run "thread" "retry" (bb-agent-thread--id))
+                    (lambda (_) (message "bb: retrying"))))
+
+(defun bb-agent-thread-compact ()
+  "Ask the agent to compact the thread's context."
+  (interactive)
+  (bb-agent--action (bb-agent--run "thread" "compact" (bb-agent-thread--id))
+                    (lambda (_) (message "bb: compacting the context"))))
+
+(defun bb-agent-thread-clear ()
+  "Clear the model context of the thread."
+  (interactive)
+  (when (yes-or-no-p "Clear the context of this thread? ")
+    (bb-agent--action (bb-agent--run "thread" "clear" (bb-agent-thread--id))
+                      (lambda (_) (message "bb: context cleared")))))
+
+(defun bb-agent-thread--item-seq-at-point ()
+  "Return the last event sequence number up to the item at point."
+  (let ((id (get-text-property (point) 'bb-agent-item)))
+    (or (and id (when-let* ((item (gethash id (bb-agent-timeline-index bb-agent-thread--timeline))))
+                  (bb-agent-item-seq item)))
+        (bb-agent-timeline-last-seq bb-agent-thread--timeline))))
+
+(defun bb-agent-thread-fork ()
+  "Fork the thread into a new one, up to the item at point."
+  (interactive)
+  (let ((id (bb-agent-thread--id))
+        (seq (bb-agent-thread--item-seq-at-point)))
+    (bb-agent--action
+     (bb-agent--run-json "thread" "fork" id "--source-seq-end" (number-to-string seq))
+     (lambda (output) (bb-agent-thread-open (or (alist-get 'id output)
+                                                (bb-agent-timeline--get output 'thread 'id)))))))
+
+(defun bb-agent-thread-edit-last-message ()
+  "Rewrite the last user message and run the thread again from there."
+  (interactive)
+  (let* ((id (bb-agent-thread--id))
+         (last (seq-find (lambda (item) (eq (bb-agent-item-kind item) 'user))
+                         (bb-agent-timeline-items bb-agent-thread--timeline)))
+         (text (read-string "Edit message: " (and last (bb-agent-item-text last)))))
+    (bb-agent--action
+     (bb-agent--with-text-file text (lambda (file)
+                                      (bb-agent--run "thread" "edit-message" id "--message-file" file)))
+     (lambda (_) (message "bb: message edited")))))
+
+(defun bb-agent-thread-copy-link ()
+  "Copy the GUI's link to the thread."
+  (interactive)
+  (let ((url (bb-agent--thread-url (or (alist-get 'thread bb-agent-thread--meta)
+                                       (list (cons 'id (bb-agent-thread--id)))))))
+    (kill-new url)
+    (message "Copied %s" url)))
+
+(defun bb-agent-thread-rename (title)
+  "Rename the thread to TITLE."
+  (interactive (list (read-string "Title: " (bb-agent-thread--title))))
+  (bb-agent--action (bb-agent--run "thread" "update" (bb-agent-thread--id) "--title" title)
+                    (lambda (_) (message "bb: renamed"))))
+
+(defun bb-agent-thread-archive ()
+  "Archive the thread."
+  (interactive)
+  (when (y-or-n-p (format "Archive %s? " (bb-agent-thread--title)))
+    (bb-agent--action (bb-agent--run "thread" "archive" (bb-agent-thread--id))
+                      (lambda (_) (message "bb: archived")))))
+
+(defun bb-agent-thread-unarchive ()
+  "Unarchive the thread."
+  (interactive)
+  (bb-agent--action (bb-agent--run "thread" "unarchive" (bb-agent-thread--id))
+                    (lambda (_) (message "bb: unarchived"))))
+
+(defun bb-agent-thread-reload ()
+  "Read the whole thread again."
+  (interactive)
+  (setq bb-agent-thread--timeline (bb-agent-timeline-create)
+        bb-agent-thread--loaded nil)
+  (bb-agent-thread--start (current-buffer))
+  (bb-agent-thread--refresh-meta)
+  (bb-agent-thread-redraw))
+
+
+;;; Info and diff
+
+(defun bb-agent-thread--environment ()
+  "Return the environment alist of the current thread."
+  (or (alist-get 'environment bb-agent-thread--meta)
+      (user-error "This thread has no environment yet")))
+
+(defun bb-agent-thread-info ()
+  "Show the thread's project, environment, branch and pull request."
+  (interactive)
+  (let* ((meta bb-agent-thread--meta)
+         (thread (alist-get 'thread meta))
+         (environment (alist-get 'environment meta))
+         (pull (bb-agent-timeline--get environment 'pullRequest 'pullRequest))
+         (title (bb-agent-thread--title))
+         (buffer (get-buffer-create (format "*bb info: %s*" title))))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (special-mode)
+        (insert (propertize title 'face 'bold) "\n\n")
+        (dolist (row `(("Thread" . ,(alist-get 'id thread))
+                       ("Status" . ,(alist-get 'status thread))
+                       ("Provider" . ,(alist-get 'providerId thread))
+                       ("Project" . ,(bb-agent--name-of (alist-get 'projectId thread) (bb-agent--projects)))
+                       ("Machine" . ,(bb-agent--name-of (alist-get 'hostId environment) (bb-agent--machines)))
+                       ("Environment" . ,(if (eq (alist-get 'isWorktree environment) t) "Worktree" "Project checkout"))
+                       ("Directory" . ,(alist-get 'path environment))
+                       ("Branch" . ,(alist-get 'branchName environment))
+                       ("Merge base" . ,(alist-get 'mergeBaseBranch environment))
+                       ("Parent" . ,(alist-get 'parentThreadId thread))
+                       ("Pull request" . ,(and pull (format "#%s %s %s" (alist-get 'number pull)
+                                                            (or (alist-get 'state pull) "")
+                                                            (or (alist-get 'url pull) ""))))
+                       ("Link" . ,(bb-agent--thread-url thread))))
+          (when (cdr row)
+            (insert (format "%-13s %s\n" (car row) (cdr row)))))
+        (goto-char (point-min))))
+    (pop-to-buffer buffer)))
+
+(defun bb-agent-thread-diff (target)
+  "Show the thread environment's changes for TARGET.
+TARGET is `all' (the branch and uncommitted changes), `uncommitted'
+or `branch_committed', as in the GUI's Diff tab."
+  (interactive (list (intern (completing-read "Changes: " '("all" "uncommitted" "branch_committed")
+                                              nil t nil nil "all"))))
+  (let* ((environment (bb-agent-thread--environment))
+         (title (bb-agent-thread--title))
+         (args (append (list "git" "diff" (alist-get 'id environment) "--target" (symbol-name target))
+                       (unless (eq target 'uncommitted)
+                         (list "--merge-base-branch" (or (alist-get 'mergeBaseBranch environment)
+                                                         (concat "origin/" (or (alist-get 'defaultBranch environment)
+                                                                               "master"))))))))
+    (bb-agent--action
+     (apply #'bb-agent--run-json args)
+     (lambda (output)
+       (let ((buffer (get-buffer-create (format "*bb diff: %s*" title)))
+             (diff (bb-agent-timeline--get output 'diff 'diff)))
+         (with-current-buffer buffer
+           (let ((inhibit-read-only t))
+             (erase-buffer)
+             (insert (if (string-empty-p (or diff "")) "No changes.\n" diff))
+             (diff-mode)
+             (setq buffer-read-only t)
+             (goto-char (point-min))))
+         (pop-to-buffer buffer))))))
+
+(defun bb-agent-thread-terminal ()
+  "Open a terminal of the thread's environment in `term-mode'."
+  (interactive)
+  (require 'term)
+  (let ((id (bb-agent-thread--id)))
+    (bb-agent--action
+     (bb-agent--run-json "terminal" "create" "--thread" id)
+     (lambda (output)
+       (let* ((terminal (or (alist-get 'id output) (bb-agent-timeline--get output 'terminal 'id)))
+              (buffer (apply #'make-term (format "bb terminal %s" terminal) (car bb-agent-cli-command) nil
+                             (append (cdr bb-agent-cli-command) (list "terminal" "attach" terminal)))))
+         (with-current-buffer buffer (term-char-mode))
+         (pop-to-buffer buffer))))))
+
+
+;;; Mode and entry
+
+(defvar-keymap bb-agent-thread-mode-map
+  :doc "Keymap of `bb-agent-thread-mode'."
+  :parent special-mode-map
+  "TAB" #'bb-agent-thread-toggle-fold
+  "<backtab>" #'bb-agent-thread-toggle-all
+  "n" #'bb-agent-thread-next-item
+  "p" #'bb-agent-thread-previous-item
+  "M-n" #'bb-agent-thread-next-message
+  "M-p" #'bb-agent-thread-previous-message
+  "c" #'bb-agent-thread-compose
+  "a" #'bb-agent-thread-respond
+  "s" #'bb-agent-thread-stop
+  "r" #'bb-agent-thread-retry
+  "e" #'bb-agent-thread-edit-last-message
+  "f" #'bb-agent-thread-fork
+  "i" #'bb-agent-thread-info
+  "d" #'bb-agent-thread-diff
+  "T" #'bb-agent-thread-terminal
+  "w" #'bb-agent-thread-copy-link
+  "R" #'bb-agent-thread-rename
+  "D" #'bb-agent-thread-archive
+  "U" #'bb-agent-thread-unarchive
+  "C" #'bb-agent-thread-compact
+  "K" #'bb-agent-thread-clear
+  "G" #'bb-agent-thread-reload)
+
+(define-derived-mode bb-agent-thread-mode special-mode "bb thread"
+  "Major mode that shows a bb thread and follows it live.
+\\{bb-agent-thread-mode-map}"
+  (setq-local bb-agent-thread--timeline (bb-agent-timeline-create))
+  (setq-local bb-agent-timeline-action-function #'bb-agent-thread--timeline-action)
+  (setq-local bb-agent--refresh-function #'bb-agent-thread--fetch-meta)
+  (setq-local revert-buffer-function (lambda (&rest _) (bb-agent-thread-reload)))
+  (setq-local header-line-format '(:eval (bb-agent-thread--header)))
+  (setq-local truncate-lines nil)
+  (setq-local word-wrap t)
+  (setq-local line-move-visual t)
+  (add-hook 'kill-buffer-hook #'bb-agent-thread--kill nil t))
+
+(defun bb-agent-thread-compose ()
+  "Go to the composer of the current thread."
+  (interactive)
+  (bb-agent-compose-show (bb-agent-thread--id) (current-buffer)))
+
+(defun bb-agent-thread-open (thread-id &optional other-window)
+  "Open the thread THREAD-ID with its composer below it.
+With OTHER-WINDOW, show it in another window, as the GUI's split."
+  (interactive (list (read-string "bb thread id: ") current-prefix-arg))
+  (bb-agent-check-events-version)
+  (let ((buffer (or (bb-agent-thread-buffer thread-id)
+                    (let ((buffer (generate-new-buffer (bb-agent-thread--buffer-name nil thread-id))))
+                      (with-current-buffer buffer
+                        (bb-agent-thread-mode)
+                        (setq bb-agent-thread-id thread-id)
+                        (bb-agent-thread--start buffer)
+                        (bb-agent--refresh-now buffer)
+                        (bb-agent-thread-redraw))
+                      buffer))))
+    (when bb-agent-thread-mark-read
+      (vow-catch (bb-agent--run "thread" "read" thread-id) #'ignore))
+    (if other-window
+        (pop-to-buffer buffer)
+      (pop-to-buffer-same-window buffer))
+    (bb-agent-compose-show thread-id buffer t)
+    buffer))
+
+(provide 'bb-agent-thread)
+
+;;; bb-agent-thread.el ends here

@@ -1,0 +1,824 @@
+;;; bb-agent-timeline.el --- Build and draw a bb thread's timeline  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Naoya Yamashita
+
+;; Author: Naoya Yamashita <conao3@gmail.com>
+;; URL: https://github.com/conao3/bb-agent.el
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; The timeline of a bb thread, built from the events that
+;; `bb-events threads follow-events' prints.  `bb-agent-timeline-apply'
+;; folds one event into a timeline; `bb-agent-timeline-insert' draws
+;; the timeline into the current buffer with foldable items, in the
+;; way the bb GUI draws its conversation: messages stay open, the work
+;; between them (thoughts, commands, reads, edits, tools) folds into a
+;; summary line once it is done, and the work in progress stays open.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'button)
+(require 'json)
+(require 'diff-mode)
+
+(defgroup bb-agent-timeline nil
+  "Faces and options of the bb thread timeline."
+  :group 'bb-agent)
+
+(defface bb-agent-user
+  '((t :inherit font-lock-keyword-face :weight bold :extend t))
+  "Face of the header of a user message.")
+
+(defface bb-agent-user-body
+  '((((background light)) :background "#f2f2f7" :extend t)
+    (((background dark)) :background "#26262c" :extend t)
+    (t :inherit default))
+  "Face of the text of a user message.")
+
+(defface bb-agent-work
+  '((t :inherit shadow))
+  "Face of the header of a work item, such as a command or a thought.")
+
+(defface bb-agent-running
+  '((t :inherit warning :weight bold))
+  "Face of the header of a work item in progress.")
+
+(defface bb-agent-failed
+  '((t :inherit error))
+  "Face of a failed item and of errors.")
+
+(defface bb-agent-attention
+  '((t :inherit warning :weight bold))
+  "Face of a card that waits for the user.")
+
+(defface bb-agent-detail
+  '((t :inherit fixed-pitch))
+  "Face of command output and other details.")
+
+(defface bb-agent-reasoning
+  '((t :inherit font-lock-comment-face :slant italic))
+  "Face of the text of a thought.")
+
+(defface bb-agent-turn
+  '((t :inherit shadow :height 0.9))
+  "Face of the line that ends a turn.")
+
+(defcustom bb-agent-timeline-fontify-markdown t
+  "Non-nil means fontify assistant messages as markdown.
+This needs `markdown-mode'."
+  :type 'boolean)
+
+(defcustom bb-agent-timeline-user-fold-lines 12
+  "User messages longer than this many lines start folded."
+  :type 'natnum)
+
+(defcustom bb-agent-timeline-output-lines 400
+  "Maximum number of output lines shown for one command; the rest is cut."
+  :type 'natnum)
+
+
+;;; Model
+
+(cl-defstruct (bb-agent-item (:constructor bb-agent-item--create))
+  "One row of the timeline."
+  id kind data text output status started-at completed-at turn seq)
+
+(cl-defstruct (bb-agent-timeline (:constructor bb-agent-timeline--create))
+  "The timeline of one thread."
+  (items nil) (index (make-hash-table :test #'equal)) (last-seq 0)
+  title (turn-starts (make-hash-table :test #'equal)) (running-turns nil))
+
+(defun bb-agent-timeline-create ()
+  "Return an empty timeline."
+  (bb-agent-timeline--create))
+
+(defun bb-agent-timeline-item-list (timeline)
+  "Return the items of TIMELINE in order."
+  (reverse (bb-agent-timeline-items timeline)))
+
+(defvar bb-agent-timeline--seq nil
+  "Sequence number of the event being applied.")
+
+(defun bb-agent-timeline--item (timeline id kind &optional time turn)
+  "Return the item ID of TIMELINE, creating one of KIND at TIME in TURN.
+The item records the sequence number of the event being applied."
+  (let ((item (or (gethash id (bb-agent-timeline-index timeline))
+                  (let ((item (bb-agent-item--create :id id :kind kind :status "running"
+                                                     :started-at time :turn turn)))
+                    (puthash id item (bb-agent-timeline-index timeline))
+                    (push item (bb-agent-timeline-items timeline))
+                    item))))
+    (when bb-agent-timeline--seq
+      (setf (bb-agent-item-seq item) bb-agent-timeline--seq))
+    item))
+
+(defun bb-agent-timeline--get (alist &rest keys)
+  "Follow KEYS through the nested ALIST."
+  (let ((value alist))
+    (dolist (key keys value)
+      (setq value (and (listp value) (alist-get key value))))))
+
+(defun bb-agent-timeline--input-text (input)
+  "Return the text of the turn INPUT list."
+  (string-join
+   (delq nil (mapcar (lambda (part)
+                       (pcase (alist-get 'type part)
+                         ("text" (alist-get 'text part))
+                         ("localImage" (format "[image: %s]" (alist-get 'path part)))
+                         (_ nil)))
+                     input))
+   "\n"))
+
+(defun bb-agent-timeline--merge-item (item new-item)
+  "Copy the fields of the event's NEW-ITEM alist into ITEM."
+  (setf (bb-agent-item-data item)
+        (let ((data (copy-alist (bb-agent-item-data item))))
+          (dolist (field new-item data)
+            (setf (alist-get (car field) data) (cdr field))))))
+
+(defun bb-agent-timeline-apply (timeline event)
+  "Fold the bb thread EVENT, an alist, into TIMELINE.
+Events at or below the last applied sequence number are ignored, so
+applying the same events twice keeps the timeline unchanged."
+  (let ((seq (alist-get 'seq event))
+        (type (alist-get 'type event))
+        (data (alist-get 'data event))
+        (time (alist-get 'createdAt event))
+        (turn (bb-agent-timeline--get event 'scope 'turnId)))
+    (when (or (not (numberp seq)) (> seq (bb-agent-timeline-last-seq timeline)))
+      (setq bb-agent-timeline--seq (and (numberp seq) seq))
+      (when (numberp seq)
+        (setf (bb-agent-timeline-last-seq timeline) seq))
+      (pcase type
+        ("client/turn/requested"
+         (let ((item (bb-agent-timeline--item timeline (or (alist-get 'requestId data) seq)
+                                              'user time)))
+           (setf (bb-agent-item-data item) data
+                 (bb-agent-item-text item) (bb-agent-timeline--input-text (alist-get 'input data))
+                 (bb-agent-item-status item) "sent")))
+        ("turn/started"
+         (puthash turn time (bb-agent-timeline-turn-starts timeline))
+         (push turn (bb-agent-timeline-running-turns timeline)))
+        ("turn/completed"
+         (setf (bb-agent-timeline-running-turns timeline)
+               (delete turn (bb-agent-timeline-running-turns timeline)))
+         (let ((item (bb-agent-timeline--item timeline (format "turn:%s" turn) 'turn
+                                              (gethash turn (bb-agent-timeline-turn-starts timeline))
+                                              turn)))
+           (setf (bb-agent-item-data item) data
+                 (bb-agent-item-status item) (or (alist-get 'status data) "completed")
+                 (bb-agent-item-completed-at item) time)))
+        ((or "item/started" "item/completed")
+         (let* ((new-item (alist-get 'item data))
+                (kind (intern (or (alist-get 'type new-item) "unknown")))
+                (item (bb-agent-timeline--item timeline (alist-get 'id new-item) kind time turn)))
+           (bb-agent-timeline--merge-item item new-item)
+           (when (equal type "item/completed")
+             (setf (bb-agent-item-completed-at item) time
+                   (bb-agent-item-status item) (or (alist-get 'status new-item) "completed"))
+             (pcase kind
+               ('agentMessage (setf (bb-agent-item-text item)
+                                    (or (alist-get 'text new-item) (bb-agent-item-text item))))
+               ('reasoning (let ((content (string-join (append (alist-get 'summary new-item)
+                                                               (alist-get 'content new-item))
+                                                       "\n\n")))
+                             (unless (string-empty-p content)
+                               (setf (bb-agent-item-text item) content))))
+               ('commandExecution (when-let* ((output (alist-get 'aggregatedOutput new-item)))
+                                    (setf (bb-agent-item-output item) output)))))))
+        ((or "item/agentMessage/delta" "item/reasoning/textDelta" "item/plan/delta")
+         (let ((item (bb-agent-timeline--item timeline (alist-get 'itemId data)
+                                              (if (equal type "item/agentMessage/delta")
+                                                  'agentMessage
+                                                'reasoning)
+                                              time turn)))
+           (setf (bb-agent-item-text item) (concat (bb-agent-item-text item) (alist-get 'delta data)))))
+        ((or "item/commandExecution/outputDelta" "item/fileChange/outputDelta")
+         (let ((item (bb-agent-timeline--item timeline (alist-get 'itemId data)
+                                              (if (equal type "item/fileChange/outputDelta")
+                                                  'fileChange
+                                                'commandExecution)
+                                              time turn)))
+           (setf (bb-agent-item-output item) (concat (bb-agent-item-output item) (alist-get 'delta data)))))
+        ((or "item/backgroundTask/progress" "item/backgroundTask/completed")
+         (let ((item (bb-agent-timeline--item timeline (or (alist-get 'itemId data)
+                                                           (bb-agent-timeline--get data 'item 'id))
+                                              'backgroundTask time turn)))
+           (bb-agent-timeline--merge-item item (or (alist-get 'item data) data))
+           (when (equal type "item/backgroundTask/completed")
+             (setf (bb-agent-item-status item) "completed"
+                   (bb-agent-item-completed-at item) time))))
+        ("system/thread-provisioning"
+         (let ((item (bb-agent-timeline--item timeline (or (alist-get 'provisioningId data) "provisioning")
+                                              'provisioning time)))
+           (setf (bb-agent-item-data item) data
+                 (bb-agent-item-status item) (or (alist-get 'status data) "active"))
+           (unless (equal (alist-get 'status data) "active")
+             (setf (bb-agent-item-completed-at item) time))))
+        ((or "system/interaction/lifecycle" "system/userQuestion/lifecycle")
+         (let* ((interaction (or (alist-get 'interaction data) data))
+                (item (bb-agent-timeline--item timeline (or (alist-get 'id interaction) seq)
+                                               'interaction time turn)))
+           (setf (bb-agent-item-data item) interaction
+                 (bb-agent-item-status item) (or (alist-get 'status interaction)
+                                                 (alist-get 'lifecycle interaction)))))
+        ((or "provider/error" "system/error")
+         (let ((item (bb-agent-timeline--item timeline (format "error:%s" seq) 'error time turn)))
+           (setf (bb-agent-item-data item) data
+                 (bb-agent-item-status item) "failed")))
+        ("provider/warning"
+         (let ((item (bb-agent-timeline--item timeline (format "warning:%s" seq) 'warning time turn)))
+           (setf (bb-agent-item-data item) data
+                 (bb-agent-item-status item) "completed")))
+        ("system/thread/interrupted"
+         (let ((item (bb-agent-timeline--item timeline (format "interrupted:%s" seq) 'interrupted time)))
+           (setf (bb-agent-item-data item) data
+                 (bb-agent-item-status item) "completed")))
+        ((or "thread/compacted" "thread/context/cleared")
+         (let ((item (bb-agent-timeline--item timeline (format "context:%s" seq) 'context time)))
+           (setf (bb-agent-item-data item) (list (cons 'type type))
+                 (bb-agent-item-status item) "completed")))
+        ("thread/name/updated"
+         (setf (bb-agent-timeline-title timeline) (alist-get 'threadName data)))))
+    timeline))
+
+(defun bb-agent-timeline-running-p (timeline)
+  "Return non-nil when a turn of TIMELINE is in progress."
+  (and (bb-agent-timeline-running-turns timeline) t))
+
+(defun bb-agent-timeline-pending-interactions (timeline)
+  "Return the pending interaction items of TIMELINE, oldest first."
+  (seq-filter (lambda (item)
+                (and (eq (bb-agent-item-kind item) 'interaction)
+                     (member (bb-agent-item-status item) '("pending"))))
+              (bb-agent-timeline-item-list timeline)))
+
+
+;;; Classification
+
+(defconst bb-agent-timeline--work-kinds
+  '(reasoning commandExecution fileRead fileChange toolCall webSearch webFetch
+              search delegation backgroundTask imageView imageGeneration
+              contextCompaction warning planSteps)
+  "Item kinds that are work between messages.")
+
+(defun bb-agent-timeline--work-p (item)
+  "Return non-nil when ITEM is work rather than a message or a card."
+  (memq (bb-agent-item-kind item) bb-agent-timeline--work-kinds))
+
+(defun bb-agent-timeline--hidden-p (item)
+  "Return non-nil when ITEM is not drawn, as the GUI suppresses it."
+  (or (eq (bb-agent-timeline--get (bb-agent-item-data item) 'presentation 'suppress) t)
+      (and (eq (bb-agent-item-kind item) 'agentMessage)
+           (string-empty-p (string-trim (or (bb-agent-item-text item) ""))))
+      (memq (bb-agent-item-kind item) '(unknown userMessage))))
+
+(defun bb-agent-timeline--duration (item &optional now)
+  "Return the duration of ITEM in seconds, using NOW when it still runs."
+  (let ((start (bb-agent-item-started-at item))
+        (end (or (bb-agent-item-completed-at item) now)))
+    (when (and (numberp start) (numberp end))
+      (max 0 (/ (- end start) 1000.0)))))
+
+(defun bb-agent-timeline--format-duration (seconds)
+  "Format SECONDS like the GUI: 4s, 1m 3s, 2h 5m."
+  (cond
+   ((null seconds) "")
+   ((< seconds 60) (format "%ds" (round seconds)))
+   ((< seconds 3600) (format "%dm %ds" (floor seconds 60) (mod (round seconds) 60)))
+   (t (format "%dh %dm" (floor seconds 3600) (mod (floor seconds 60) 60)))))
+
+(defun bb-agent-timeline--failed-p (item)
+  "Return non-nil when ITEM failed."
+  (or (member (bb-agent-item-status item) '("failed" "declined" "error"))
+      (let ((code (alist-get 'exitCode (bb-agent-item-data item))))
+        (and (numberp code) (/= code 0)))))
+
+(defun bb-agent-timeline--running-p (item)
+  "Return non-nil when ITEM is still in progress."
+  (member (bb-agent-item-status item) '("running" "inProgress" "in_progress" "active" "pending")))
+
+(defun bb-agent-timeline--short-path (path)
+  "Return PATH shortened for a header line."
+  (if (and (stringp path) (> (length path) 70))
+      (concat "…" (substring path (- (length path) 69)))
+    (or path "")))
+
+(defun bb-agent-timeline--change-stats (change)
+  "Return (ADDED . REMOVED) line counts of the diff in CHANGE."
+  (let ((added 0) (removed 0))
+    (dolist (line (split-string (or (alist-get 'diff change) "") "\n"))
+      (cond ((string-prefix-p "+++" line))
+            ((string-prefix-p "---" line))
+            ((string-prefix-p "+" line) (cl-incf added))
+            ((string-prefix-p "-" line) (cl-incf removed))))
+    (cons added removed)))
+
+(defun bb-agent-timeline--label (item)
+  "Return the GUI's label for ITEM, such as \"Ran command\"."
+  (let* ((presentation (alist-get 'presentation (bb-agent-item-data item)))
+         (label (alist-get 'label presentation)))
+    (if (bb-agent-timeline--running-p item)
+        (alist-get 'pending label)
+      (alist-get 'completed label))))
+
+(defun bb-agent-timeline-summary (items)
+  "Return the one-line summary of the work ITEMS, like the GUI's step summary."
+  (let ((counts nil))
+    (dolist (item items)
+      (let ((key (pcase (bb-agent-item-kind item)
+                   ('commandExecution "command")
+                   ('fileRead "file read")
+                   ('fileChange "edit")
+                   ('reasoning "thought")
+                   ((or 'webSearch 'webFetch 'search) "search")
+                   ('delegation "subagent")
+                   (_ "tool"))))
+        (setf (alist-get key counts nil nil #'equal) (1+ (alist-get key counts 0 nil #'equal)))))
+    (let ((parts (mapcar (lambda (key)
+                           (let ((count (alist-get key counts 0 nil #'equal)))
+                             (when (> count 0)
+                               (pcase key
+                                 ("command" (format "ran %d command%s" count (if (= count 1) "" "s")))
+                                 ("file read" (format "read %d file%s" count (if (= count 1) "" "s")))
+                                 ("edit" (format "edited %d time%s" count (if (= count 1) "" "s")))
+                                 ("thought" (format "thought %d time%s" count (if (= count 1) "" "s")))
+                                 ("search" (format "searched %d time%s" count (if (= count 1) "" "s")))
+                                 ("subagent" (format "ran %d subagent%s" count (if (= count 1) "" "s")))
+                                 (_ (format "used %d tool%s" count (if (= count 1) "" "s")))))))
+                         '("thought" "command" "file read" "edit" "search" "tool" "subagent")))
+          (errors (cl-count-if #'bb-agent-timeline--failed-p items)))
+      (concat (bb-agent-timeline--capitalize-first (string-join (delq nil parts) ", "))
+              (if (> errors 0) (format ", %d error%s" errors (if (= errors 1) "" "s")) "")))))
+
+(defun bb-agent-timeline--capitalize-first (string)
+  "Return STRING with its first character in upper case."
+  (if (string-empty-p string) string
+    (concat (upcase (substring string 0 1)) (substring string 1))))
+
+
+;;; Drawing
+
+(defvar-local bb-agent-timeline--folds nil
+  "Hash table of fold keys to `open' or `closed', set by the user.")
+
+(defun bb-agent-timeline--folds ()
+  "Return the fold table of the current buffer."
+  (or bb-agent-timeline--folds
+      (setq bb-agent-timeline--folds (make-hash-table :test #'equal))))
+
+(defun bb-agent-timeline-open-p (key default)
+  "Return non-nil when the fold KEY is open, using DEFAULT when unset."
+  (pcase (gethash key (bb-agent-timeline--folds))
+    ('open t)
+    ('closed nil)
+    (_ default)))
+
+(defun bb-agent-timeline-toggle (key default)
+  "Toggle the fold KEY whose unset state is DEFAULT."
+  (puthash key (if (bb-agent-timeline-open-p key default) 'closed 'open)
+           (bb-agent-timeline--folds)))
+
+(defvar bb-agent-timeline-action-function nil
+  "Function called with an action and its arguments by the timeline's buttons.")
+
+(defun bb-agent-timeline--insert-header (key default face text &optional anchor)
+  "Insert a foldable header line TEXT in FACE for the fold KEY with DEFAULT.
+ANCHOR names the item that the line belongs to."
+  (let ((open (bb-agent-timeline-open-p key default))
+        (start (point)))
+    (insert (if open "▾ " "▸ ") (propertize text 'face face) "\n")
+    (add-text-properties start (point)
+                         (list 'bb-agent-fold key 'bb-agent-fold-default default
+                               'bb-agent-anchor (or anchor key)))
+    open))
+
+(defun bb-agent-timeline--insert-body (text face &optional indent)
+  "Insert TEXT in FACE, indented by INDENT spaces (default 4)."
+  (let ((prefix (make-string (or indent 4) ?\s)))
+    (dolist (line (split-string (string-trim-right (or text "")) "\n"))
+      (insert prefix (propertize line 'face face) "\n"))))
+
+(defun bb-agent-timeline--fontify (text mode)
+  "Return TEXT fontified by the major MODE, or TEXT when MODE is not available."
+  (if (fboundp mode)
+      (condition-case nil
+          (with-temp-buffer
+            (insert text)
+            (delay-mode-hooks (funcall mode))
+            (font-lock-ensure)
+            (buffer-string))
+        (error text))
+    text))
+
+(defun bb-agent-timeline--markdown (text)
+  "Return the markdown TEXT fontified for display."
+  (if (and bb-agent-timeline-fontify-markdown (require 'markdown-mode nil t))
+      (bb-agent-timeline--fontify text 'gfm-view-mode)
+    text))
+
+(defun bb-agent-timeline--time (milliseconds)
+  "Format the epoch MILLISECONDS as a local time of day."
+  (if (numberp milliseconds)
+      (format-time-string "%H:%M" (/ milliseconds 1000.0))
+    ""))
+
+(defun bb-agent-timeline--work-title (item now)
+  "Return the header text of the work ITEM at NOW."
+  (let* ((data (bb-agent-item-data item))
+         (duration (bb-agent-timeline--format-duration (bb-agent-timeline--duration item now)))
+         (running (bb-agent-timeline--running-p item))
+         (failed (bb-agent-timeline--failed-p item))
+         (title
+          (pcase (bb-agent-item-kind item)
+            ('reasoning (format "%s %s" (if running "Thinking" "Thought") duration))
+            ('commandExecution
+             (format "%s %s  %s%s" (if running "Running" "Ran")
+                     (string-trim (car (split-string (or (alist-get 'title (alist-get 'presentation data))
+                                                         (alist-get 'command data) "")
+                                                     "\n")))
+                     duration
+                     (let ((code (alist-get 'exitCode data)))
+                       (if (and (numberp code) (/= code 0)) (format "  exit %d" code) ""))))
+            ('fileRead (format "Read %s" (bb-agent-timeline--short-path (alist-get 'path data))))
+            ('fileChange
+             (string-join
+              (mapcar (lambda (change)
+                        (let ((stats (bb-agent-timeline--change-stats change)))
+                          (format "%s %s +%d −%d"
+                                  (pcase (alist-get 'kind change)
+                                    ("add" "Created") ("delete" "Deleted") (_ "Edited"))
+                                  (bb-agent-timeline--short-path (alist-get 'path change))
+                                  (car stats) (cdr stats))))
+                      (alist-get 'changes data))
+              ", "))
+            ('toolCall (format "%s %s" (or (bb-agent-timeline--label item)
+                                           (format "Ran %s" (alist-get 'tool data)))
+                               (or (alist-get 'title (alist-get 'presentation data)) "")))
+            ('webSearch (format "Searched the web: %s" (string-join (alist-get 'queries data) ", ")))
+            ('webFetch (format "Fetched %s" (alist-get 'url data)))
+            ('search (format "Searched %s" (or (alist-get 'query data) "")))
+            ('delegation (format "%s %s" (if running "Running subagent" "Ran subagent")
+                                 (or (alist-get 'label data) "")))
+            ('backgroundTask (format "Background %s: %s" (or (alist-get 'taskType data) "task")
+                                     (or (alist-get 'description data) "")))
+            ('contextCompaction "Context compacted")
+            ('warning (format "Warning: %s" (car (split-string (or (alist-get 'summary data) "") "\n"))))
+            (kind (format "%s" (or (bb-agent-timeline--label item) kind))))))
+    (concat (string-trim title) (if failed "  ✗" ""))))
+
+(defun bb-agent-timeline--work-body (item)
+  "Insert the details of the work ITEM."
+  (let ((data (bb-agent-item-data item)))
+    (pcase (bb-agent-item-kind item)
+      ('reasoning (bb-agent-timeline--insert-body (bb-agent-item-text item) 'bb-agent-reasoning))
+      ('commandExecution
+       (bb-agent-timeline--insert-body (concat "$ " (or (alist-get 'command data) "")) 'bb-agent-detail)
+       (let* ((output (string-trim-right (or (bb-agent-item-output item) "")))
+              (lines (split-string output "\n"))
+              (cut (> (length lines) bb-agent-timeline-output-lines)))
+         (unless (string-empty-p output)
+           (bb-agent-timeline--insert-body
+            (string-join (if cut (last lines bb-agent-timeline-output-lines) lines) "\n")
+            'bb-agent-detail)
+           (when cut
+             (bb-agent-timeline--insert-body
+              (format "(%d earlier lines not shown)" (- (length lines) bb-agent-timeline-output-lines))
+              'shadow))))
+       (when-let* ((code (alist-get 'exitCode data)))
+         (bb-agent-timeline--insert-body (format "exit code %s" code)
+                                         (if (and (numberp code) (/= code 0)) 'bb-agent-failed 'shadow))))
+      ('fileChange
+       (dolist (change (alist-get 'changes data))
+         (bb-agent-timeline--insert-body (or (alist-get 'path change) "") 'bold)
+         (let ((diff (alist-get 'diff change)))
+           (when diff
+             (let ((start (point)))
+               (bb-agent-timeline--insert-body diff 'bb-agent-detail)
+               (bb-agent-timeline--fontify-diff start (point))))))
+       (when-let* ((error (alist-get 'error data)))
+         (bb-agent-timeline--insert-body (format "%s" error) 'bb-agent-failed)))
+      ('toolCall
+       (bb-agent-timeline--insert-body (format "tool: %s%s" (alist-get 'tool data)
+                                               (if (alist-get 'server data)
+                                                   (format " (%s)" (alist-get 'server data)) ""))
+                                       'bold)
+       (when-let* ((arguments (alist-get 'arguments data)))
+         (bb-agent-timeline--insert-body (bb-agent-timeline--json arguments) 'bb-agent-detail))
+       (when-let* ((result (alist-get 'result data)))
+         (bb-agent-timeline--insert-body (if (stringp result) result (bb-agent-timeline--json result))
+                                         'bb-agent-detail)))
+      ('webFetch (when-let* ((text (alist-get 'resultText data)))
+                   (bb-agent-timeline--insert-body text 'bb-agent-detail)))
+      ('delegation (when-let* ((summary (alist-get 'summary data)))
+                     (bb-agent-timeline--insert-body summary 'default)))
+      ('backgroundTask (when-let* ((summary (alist-get 'summary data)))
+                         (bb-agent-timeline--insert-body summary 'default)))
+      ('warning (bb-agent-timeline--insert-body (or (alist-get 'summary data) "") 'shadow))
+      (_ nil))))
+
+(defun bb-agent-timeline--has-body-p (item)
+  "Return non-nil when the work ITEM has details to open."
+  (not (memq (bb-agent-item-kind item) '(fileRead webSearch search contextCompaction))))
+
+(defun bb-agent-timeline--json (value)
+  "Return VALUE as indented JSON text."
+  (condition-case nil
+      (with-temp-buffer
+        (insert (json-encode value))
+        (json-pretty-print-buffer)
+        (buffer-string))
+    (error (format "%S" value))))
+
+(defun bb-agent-timeline--fontify-diff (start end)
+  "Color the diff lines between START and END."
+  (save-excursion
+    (goto-char start)
+    (while (< (point) end)
+      (let ((line (buffer-substring (line-beginning-position) (line-end-position))))
+        (let ((text (string-trim-left line)))
+          (cond ((string-prefix-p "@@" text)
+                 (put-text-property (line-beginning-position) (line-end-position) 'face 'diff-hunk-header))
+                ((or (string-prefix-p "+++" text) (string-prefix-p "---" text))
+                 (put-text-property (line-beginning-position) (line-end-position) 'face 'diff-file-header))
+                ((string-prefix-p "+" text)
+                 (put-text-property (line-beginning-position) (line-end-position) 'face 'diff-added))
+                ((string-prefix-p "-" text)
+                 (put-text-property (line-beginning-position) (line-end-position) 'face 'diff-removed)))))
+      (forward-line 1))))
+
+(defun bb-agent-timeline--insert-work (item now)
+  "Insert the work ITEM at NOW as a foldable line."
+  (let* ((running (bb-agent-timeline--running-p item))
+         (failed (bb-agent-timeline--failed-p item))
+         (face (cond (failed 'bb-agent-failed) (running 'bb-agent-running) (t 'bb-agent-work)))
+         (title (bb-agent-timeline--work-title item now))
+         (key (bb-agent-item-id item))
+         (start (point)))
+    (if (bb-agent-timeline--has-body-p item)
+        (when (bb-agent-timeline--insert-header key (and running (memq (bb-agent-item-kind item)
+                                                                       '(commandExecution delegation)))
+                                                face title)
+          (bb-agent-timeline--work-body item))
+      (insert "  " (propertize title 'face face) "\n"))
+    (put-text-property start (point) 'bb-agent-anchor key)
+    (put-text-property start (point) 'bb-agent-item key)))
+
+(defun bb-agent-timeline--insert-user (item)
+  "Insert the user message ITEM."
+  (let* ((data (bb-agent-item-data item))
+         (initiator (alist-get 'initiator data))
+         (key (bb-agent-item-id item))
+         (text (string-trim (or (bb-agent-item-text item) "")))
+         (long (> (cl-count ?\n text) bb-agent-timeline-user-fold-lines))
+         (start (point))
+         (who (pcase initiator
+                ((or "user" 'nil) "You")
+                ("agent" "Agent")
+                ("system" "System")
+                (other other))))
+    (insert "\n")
+    (when (bb-agent-timeline--insert-header key (not long) 'bb-agent-user
+                                            (format "%s  %s%s" who
+                                                    (bb-agent-timeline--time (bb-agent-item-started-at item))
+                                                    (if (equal (bb-agent-timeline--get data 'target 'kind) "steer")
+                                                        "  (steer)" "")))
+      (let ((body-start (point)))
+        (bb-agent-timeline--insert-body text 'bb-agent-user-body 2)
+        (add-face-text-property body-start (point) 'bb-agent-user-body t)))
+    (put-text-property start (point) 'bb-agent-anchor key)
+    (put-text-property start (point) 'bb-agent-item key)
+    (put-text-property start (point) 'bb-agent-user-message key)))
+
+(defun bb-agent-timeline--insert-message (item)
+  "Insert the assistant message ITEM."
+  (let ((start (point)))
+    (insert "\n" (bb-agent-timeline--markdown (string-trim (or (bb-agent-item-text item) ""))) "\n")
+    (put-text-property start (point) 'bb-agent-anchor (bb-agent-item-id item))
+    (put-text-property start (point) 'bb-agent-item (bb-agent-item-id item))))
+
+(defun bb-agent-timeline--interaction-title (interaction)
+  "Return a one-line description of the INTERACTION alist."
+  (let* ((payload (alist-get 'payload interaction))
+         (subject (alist-get 'subject payload)))
+    (pcase (alist-get 'kind payload)
+      ("approval"
+       (pcase (alist-get 'kind subject)
+         ("command" (format "Run %s" (alist-get 'command subject)))
+         ("file_change" "Edit files")
+         ("permission_grant" (format "Grant permissions%s"
+                                     (if (alist-get 'toolName subject)
+                                         (format " to %s" (alist-get 'toolName subject)) "")))
+         ("plan" "Approve the plan")
+         ("tool_use" (format "Use %s" (alist-get 'tool subject)))
+         (kind (format "Approve %s" kind))))
+      ("user_question"
+       (string-join (mapcar (lambda (question) (alist-get 'prompt question))
+                            (alist-get 'questions payload))
+                    " / "))
+      ("plugin" (format "%s" (or (alist-get 'title payload) "Plugin request")))
+      (kind (format "%s" kind)))))
+
+(defun bb-agent-timeline--resolution-text (interaction)
+  "Return how INTERACTION was resolved."
+  (let ((resolution (alist-get 'resolution interaction)))
+    (pcase (alist-get 'decision resolution)
+      ("allow_once" "approved")
+      ("allow_for_session" "approved for this session")
+      ("deny" "denied")
+      (_ (if (equal (alist-get 'kind resolution) "user_answer") "answered"
+           (or (alist-get 'status interaction) ""))))))
+
+(defun bb-agent-timeline--insert-interaction (item)
+  "Insert the interaction ITEM as a line, or as a card while it is pending."
+  (let* ((interaction (bb-agent-item-data item))
+         (payload (alist-get 'payload interaction))
+         (pending (equal (bb-agent-item-status item) "pending"))
+         (title (bb-agent-timeline--interaction-title interaction))
+         (start (point)))
+    (if (not pending)
+        (insert "  " (propertize (format "%s: %s (%s)"
+                                         (if (equal (alist-get 'kind payload) "user_question")
+                                             "Question" "Approval")
+                                         (car (split-string title "\n"))
+                                         (bb-agent-timeline--resolution-text interaction))
+                                 'face 'bb-agent-work)
+                "\n")
+      (insert "\n" (propertize (if (equal (alist-get 'kind payload) "user_question")
+                                   "  ? Question" "  ! Approval needed")
+                               'face 'bb-agent-attention)
+              "\n")
+      (bb-agent-timeline--insert-body title 'bold)
+      (when-let* ((reason (alist-get 'reason payload)))
+        (bb-agent-timeline--insert-body reason 'shadow))
+      (when-let* ((plan (bb-agent-timeline--get payload 'subject 'plan)))
+        (bb-agent-timeline--insert-body (bb-agent-timeline--markdown plan) 'default))
+      (dolist (question (alist-get 'questions payload))
+        (let ((index 0))
+          (dolist (option (alist-get 'options question))
+            (cl-incf index)
+            (bb-agent-timeline--insert-body (format "%d. %s%s" index (alist-get 'label option)
+                                                    (if (alist-get 'description option)
+                                                        (format " — %s" (alist-get 'description option)) ""))
+                                            'default))))
+      (insert "    ")
+      (dolist (action (bb-agent-timeline--interaction-actions interaction))
+        (insert-text-button (format "[%s]" (car action))
+                            'action (let ((args (cdr action)))
+                                      (lambda (_) (when bb-agent-timeline-action-function
+                                                    (apply bb-agent-timeline-action-function args))))
+                            'follow-link t)
+        (insert " "))
+      (insert "\n"))
+    (put-text-property start (point) 'bb-agent-anchor (bb-agent-item-id item))
+    (put-text-property start (point) 'bb-agent-item (bb-agent-item-id item))
+    (when pending
+      (put-text-property start (point) 'bb-agent-interaction (alist-get 'id interaction)))))
+
+(defun bb-agent-timeline--interaction-actions (interaction)
+  "Return the buttons of the pending INTERACTION as (LABEL ACTION ARGS...)."
+  (let* ((payload (alist-get 'payload interaction))
+         (id (alist-get 'id interaction))
+         (decisions (or (alist-get 'availableDecisions payload) '("allow_once" "deny"))))
+    (pcase (alist-get 'kind payload)
+      ("approval"
+       (let ((plan (equal (bb-agent-timeline--get payload 'subject 'kind) "plan")))
+         (delq nil
+               (list (when (member "allow_once" decisions)
+                       (list (if plan "Approve plan" "Allow once") 'resolve id "allow_once"))
+                     (when (member "allow_for_session" decisions)
+                       (list "Allow for session" 'resolve id "allow_for_session"))
+                     (when (member "deny" decisions)
+                       (list (if plan "Keep planning" "Deny") 'resolve id "deny"))))))
+      ("user_question" (list (list "Answer" 'answer id)))
+      (_ nil))))
+
+(defun bb-agent-timeline--insert-provisioning (item)
+  "Insert the workspace provisioning ITEM."
+  (let* ((data (bb-agent-item-data item))
+         (done (not (equal (alist-get 'status data) "active")))
+         (key (bb-agent-item-id item))
+         (start (point)))
+    (when (bb-agent-timeline--insert-header
+           key (not done) 'bb-agent-work
+           (if done
+               (format "Provisioned thread %s"
+                       (bb-agent-timeline--format-duration (bb-agent-timeline--duration item)))
+             "Provisioning thread…"))
+      (bb-agent-timeline--insert-body
+       (mapconcat (lambda (entry) (or (alist-get 'text entry) "")) (alist-get 'entries data) "\n")
+       'bb-agent-detail))
+    (put-text-property start (point) 'bb-agent-anchor key)
+    (put-text-property start (point) 'bb-agent-item key)))
+
+(defun bb-agent-timeline--insert-line (item)
+  "Insert the one-line ITEM: errors, interruptions, context and turn ends."
+  (let* ((data (bb-agent-item-data item))
+         (start (point)))
+    (pcase (bb-agent-item-kind item)
+      ('error
+       (insert "\n  " (propertize (format "Error: %s" (or (alist-get 'message data) "")) 'face 'bb-agent-failed) "\n")
+       (when-let* ((detail (alist-get 'detail data)))
+         (bb-agent-timeline--insert-body detail 'bb-agent-failed)))
+      ('interrupted
+       (insert "  " (propertize (format "Interrupted (%s)" (or (alist-get 'reason data) "")) 'face 'bb-agent-failed) "\n"))
+      ('context
+       (insert "  " (propertize (if (equal (alist-get 'type data) "thread/compacted")
+                                    "Context compacted" "Context cleared")
+                                'face 'bb-agent-work)
+               "\n"))
+      ('turn
+       (let ((status (bb-agent-item-status item)))
+         (unless (save-excursion (forward-line -1) (looking-at-p "^$"))
+           (insert "\n"))
+         (insert (propertize (format "  — %s %s —"
+                                     (pcase status
+                                       ("completed" "Worked for")
+                                       ("interrupted" "Stopped after")
+                                       (_ "Failed after"))
+                                     (bb-agent-timeline--format-duration (bb-agent-timeline--duration item)))
+                             'face (if (equal status "completed") 'bb-agent-turn 'bb-agent-failed))
+                 "\n"))))
+    (put-text-property start (point) 'bb-agent-anchor (bb-agent-item-id item))
+    (put-text-property start (point) 'bb-agent-item (bb-agent-item-id item))))
+
+(defun bb-agent-timeline--insert-group (items now open-default)
+  "Insert the work ITEMS at NOW, folded under one summary line.
+OPEN-DEFAULT says whether the group starts open."
+  (let* ((key (format "group:%s" (bb-agent-item-id (car items))))
+         (start (point)))
+    (when (bb-agent-timeline--insert-header
+           key open-default
+           (if (cl-some #'bb-agent-timeline--failed-p items) 'bb-agent-failed 'bb-agent-work)
+           (bb-agent-timeline-summary items))
+      (dolist (item items)
+        (let ((item-start (point)))
+          (insert "  ")
+          (bb-agent-timeline--insert-work item now)
+          (put-text-property item-start (point) 'bb-agent-anchor (bb-agent-item-id item)))))
+    (put-text-property start (+ start 2) 'bb-agent-anchor key)))
+
+(defun bb-agent-timeline--segments (items running)
+  "Split ITEMS into drawing segments.
+Each segment is (work . ITEMS) for a run of work, or (single . ITEM).
+The last run of work stays open while RUNNING."
+  (let ((segments nil) (run nil))
+    (cl-flet ((flush ()
+                (when run
+                  (push (cons 'work (nreverse run)) segments)
+                  (setq run nil))))
+      (dolist (item items)
+        (cond ((bb-agent-timeline--hidden-p item))
+              ((bb-agent-timeline--work-p item) (push item run))
+              (t (flush) (push (cons 'single item) segments))))
+      (flush))
+    (let ((result (nreverse segments)))
+      (if (and running result (eq (car (car (last result))) 'work))
+          (append (butlast result) (list (cons 'live (cdr (car (last result))))))
+        result))))
+
+(defun bb-agent-timeline-insert (timeline &optional now)
+  "Insert TIMELINE into the current buffer at point, drawing it at NOW.
+NOW is the current time in epoch milliseconds, for the elapsed time of
+the work in progress."
+  (let ((now (or now (* 1000 (float-time))))
+        (running (bb-agent-timeline-running-p timeline)))
+    (dolist (segment (bb-agent-timeline--segments (bb-agent-timeline-item-list timeline) running))
+      (pcase (car segment)
+        ('single
+         (let ((item (cdr segment)))
+           (pcase (bb-agent-item-kind item)
+             ('user (bb-agent-timeline--insert-user item))
+             ('agentMessage (bb-agent-timeline--insert-message item))
+             ('interaction (bb-agent-timeline--insert-interaction item))
+             ('provisioning (bb-agent-timeline--insert-provisioning item))
+             (_ (bb-agent-timeline--insert-line item)))))
+        ('work
+         (let ((items (cdr segment)))
+           (if (cdr items)
+               (bb-agent-timeline--insert-group items now nil)
+             (bb-agent-timeline--insert-work (car items) now))))
+        ('live
+         (dolist (item (cdr segment))
+           (bb-agent-timeline--insert-work item now)))))
+    (when running
+      (insert "\n" (propertize "  Working…" 'face 'bb-agent-running 'bb-agent-anchor 'working) "\n"))))
+
+(provide 'bb-agent-timeline)
+
+;;; bb-agent-timeline.el ends here

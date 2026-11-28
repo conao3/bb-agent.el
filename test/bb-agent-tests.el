@@ -1,4 +1,4 @@
-;;; bb-agent-tests.el --- Test definitions for bb  -*- lexical-binding: t; -*-
+;;; bb-agent-tests.el --- Test definitions for bb-agent  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Naoya Yamashita
 
@@ -20,9 +20,10 @@
 
 ;;; Commentary:
 
-;; Test definitions for `bb-agent'.  The integration tests run bb-agent.el against
-;; test/fake-bb and test/fake-bb-events, which return canned output and
-;; record how they were called.
+;; Test definitions for `bb-agent'.  The timeline tests feed made-up
+;; events; the integration tests run bb-agent against test/fake-bb and
+;; test/fake-bb-events, which return canned output and record how they
+;; were called.
 
 
 ;;; Code:
@@ -30,16 +31,145 @@
 (require 'cort)
 (require 'bb-agent)
 
+(set-time-zone-rule t)
+
 (defconst bb-agent-tests--directory
   (file-name-directory (or load-file-name buffer-file-name))
   "Directory of this file.")
 
+
+;;; Made-up events
+
+(defun bb-agent-tests--event (seq type data &optional turn)
+  "Return an event SEQ of TYPE with DATA in TURN."
+  `((seq . ,seq) (type . ,type) (createdAt . ,(* seq 1000))
+    (scope . ,(if turn `((kind . "turn") (turnId . ,turn)) '((kind . "thread"))))
+    (data . ,data)))
+
+(defun bb-agent-tests--events ()
+  "Return the events of a made-up turn: a thought, two commands, an edit and a reply."
+  (list
+   (bb-agent-tests--event 1 "client/turn/requested"
+                          '((requestId . "creq_1") (initiator . "user")
+                            (input . (((type . "text") (text . "Fix the build"))))))
+   (bb-agent-tests--event 2 "system/thread-provisioning"
+                          '((provisioningId . "tpv_1") (status . "completed")
+                            (entries . (((text . "Using workspace: /work"))))))
+   (bb-agent-tests--event 3 "turn/started" nil "t1")
+   (bb-agent-tests--event 4 "item/started" '((item . ((type . "reasoning") (id . "i1")))) "t1")
+   (bb-agent-tests--event 5 "item/reasoning/textDelta" '((itemId . "i1") (delta . "Look at ")) "t1")
+   (bb-agent-tests--event 6 "item/reasoning/textDelta" '((itemId . "i1") (delta . "the log.")) "t1")
+   (bb-agent-tests--event 7 "item/completed" '((item . ((type . "reasoning") (id . "i1")
+                                                        (summary . []) (content . ("Look at the log.")))))
+                          "t1")
+   (bb-agent-tests--event 8 "item/started" '((item . ((type . "commandExecution") (id . "i2")
+                                                      (command . "make test")))) "t1")
+   (bb-agent-tests--event 9 "item/commandExecution/outputDelta" '((itemId . "i2") (delta . "FAIL\n")) "t1")
+   (bb-agent-tests--event 10 "item/completed" '((item . ((type . "commandExecution") (id . "i2")
+                                                         (command . "make test") (status . "failed")
+                                                         (exitCode . 2) (aggregatedOutput . "FAIL\n"))))
+                          "t1")
+   (bb-agent-tests--event 11 "item/completed"
+                          '((item . ((type . "fileChange") (id . "i3") (status . "completed")
+                                     (changes . (((path . "/work/Makefile") (kind . "update")
+                                                  (diff . "--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n")))))))
+                          "t1")
+   (bb-agent-tests--event 12 "item/started" '((item . ((type . "agentMessage") (id . "i4")))) "t1")
+   (bb-agent-tests--event 13 "item/agentMessage/delta" '((itemId . "i4") (delta . "Fixed the ")) "t1")
+   (bb-agent-tests--event 14 "item/agentMessage/delta" '((itemId . "i4") (delta . "Makefile.")) "t1")
+   (bb-agent-tests--event 15 "item/completed" '((item . ((type . "agentMessage") (id . "i4")
+                                                         (text . "Fixed the Makefile.")))) "t1")
+   (bb-agent-tests--event 16 "turn/completed" '((status . "completed")) "t1")))
+
+(defun bb-agent-tests--approval-event (seq status)
+  "Return a command approval event SEQ in STATUS."
+  (bb-agent-tests--event seq "system/interaction/lifecycle"
+                         `((interaction . ((id . "pint_1") (status . ,status)
+                                           (payload . ((kind . "approval")
+                                                       (subject . ((kind . "command") (command . "curl -sI https://example.test")))
+                                                       (reason . "Fetch headers")
+                                                       (availableDecisions . ("allow_once" "allow_for_session" "deny"))))
+                                           (resolution . ,(if (equal status "resolved") '((decision . "allow_for_session")) nil)))))
+                         "t2"))
+
+(defun bb-agent-tests--render (events &optional opened)
+  "Return the text that EVENTS draw, with the fold keys OPENED open."
+  (let ((timeline (bb-agent-timeline-create)))
+    (dolist (event events) (bb-agent-timeline-apply timeline event))
+    (with-temp-buffer
+      (dolist (key opened) (puthash key 'open (bb-agent-timeline--folds)))
+      (let ((bb-agent-timeline-fontify-markdown nil))
+        (bb-agent-timeline-insert timeline 0))
+      (buffer-substring-no-properties (point-min) (point-max)))))
+
+(defun bb-agent-tests--render-each (events)
+  "Return the text after applying EVENTS one at a time, drawing after each."
+  (let ((timeline (bb-agent-timeline-create)) text)
+    (dolist (event events)
+      (bb-agent-timeline-apply timeline event)
+      (setq text (with-temp-buffer
+                   (let ((bb-agent-timeline-fontify-markdown nil))
+                     (bb-agent-timeline-insert timeline 0))
+                   (buffer-substring-no-properties (point-min) (point-max)))))
+    text))
+
+
+;;; Timeline
+
+(cort-deftest bb-agent/timeline-summary-folds-finished-work
+  '((:equal (bb-agent-tests--render (bb-agent-tests--events))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Thought 1 time, ran 1 command, edited 1 time, 1 error\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
+
+(cort-deftest bb-agent/timeline-group-opens-to-items
+  '((:equal (bb-agent-tests--render (bb-agent-tests--events) '("group:i1" "i2"))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▾ Thought 1 time, ran 1 command, edited 1 time, 1 error\n  ▸ Thought 3s\n  ▾ Ran make test  2s  exit 2  ✗\n    $ make test\n    FAIL\n    exit code 2\n  ▸ Edited /work/Makefile +1 −1\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
+
+(cort-deftest bb-agent/timeline-one-at-a-time-equals-batch
+  '((:equal (bb-agent-tests--render-each (bb-agent-tests--events))
+            (bb-agent-tests--render (bb-agent-tests--events)))
+    (:equal (bb-agent-tests--render (append (bb-agent-tests--events) (bb-agent-tests--events)))
+            (bb-agent-tests--render (bb-agent-tests--events)))))
+
+(cort-deftest bb-agent/timeline-live-work-stays-open
+  '((:equal (bb-agent-tests--render (seq-take (bb-agent-tests--events) 9))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Thought 3s\n▾ Running make test  0s\n    $ make test\n    FAIL\n\n  Working…\n")))
+
+(cort-deftest bb-agent/timeline-pending-approval-card
+  '((:equal (bb-agent-tests--render (list (bb-agent-tests--approval-event 20 "pending")))
+            "\n  ! Approval needed\n    Run curl -sI https://example.test\n    Fetch headers\n    [Allow once] [Allow for session] [Deny] \n")
+    (:equal (bb-agent-tests--render (list (bb-agent-tests--approval-event 20 "pending")
+                                          (bb-agent-tests--approval-event 21 "resolved")))
+            "  Approval: Run curl -sI https://example.test (approved for this session)\n")))
+
+(cort-deftest bb-agent/timeline-question-card
+  '((:equal (bb-agent-tests--render
+             (list (bb-agent-tests--event
+                    30 "system/interaction/lifecycle"
+                    '((interaction . ((id . "pint_2") (status . "pending")
+                                      (payload . ((kind . "user_question")
+                                                  (questions . (((id . "q1") (prompt . "Which color?") (multiSelect . nil)
+                                                                 (allowFreeText . t)
+                                                                 (options . (((value . "v1") (label . "Red"))
+                                                                             ((value . "v2") (label . "Blue")))))))))))))))
+            "\n  ? Question\n    Which color?\n    1. Red\n    2. Blue\n    [Answer] \n")))
+
+
+;;; Thread list status
+
+(cort-deftest bb-agent/list-status-priority
+  '((:eq (bb-agent-list--status '((hasPendingInteraction . t) (runtime . ((displayStatus . "active"))))) 'waiting)
+    (:eq (bb-agent-list--status '((runtime . ((displayStatus . "active"))))) 'working)
+    (:eq (bb-agent-list--status '((lastReadAt . 1) (latestAttentionAt . 2))) 'unread)
+    (:eq (bb-agent-list--status '((lastReadAt . 3) (latestAttentionAt . 2))) 'idle)
+    (:eq (bb-agent-list--status '((status . "error") (latestAttentionAt . 2))) 'unread-error)))
+
+
+;;; Against the fake commands
+
 (defun bb-agent-tests--wait (predicate)
   "Wait up to 10 seconds for PREDICATE to return non-nil and return its value."
-  (let ((deadline (+ (float-time) 10))
-        value)
-    (while (and (not (setq value (funcall predicate)))
-                (< (float-time) deadline))
+  (let ((deadline (+ (float-time) 10)) value)
+    (while (and (not (setq value (funcall predicate))) (< (float-time) deadline))
       (accept-process-output nil 0.05))
     value))
 
@@ -47,22 +177,35 @@
   "Return the contents of NAME in DIR, or nil when it does not exist."
   (let ((file (expand-file-name name dir)))
     (when (file-exists-p file)
-      (with-temp-buffer
-        (insert-file-contents file)
-        (buffer-string)))))
+      (with-temp-buffer (insert-file-contents file) (buffer-string)))))
 
-(defun bb-agent-tests--call (fake-dir function)
-  "Call FUNCTION with the fake commands that record into FAKE-DIR."
-  (let ((process-environment (cons (concat "BB_FAKE_DIR=" fake-dir) process-environment))
+(defun bb-agent-tests--calls (dir &optional events)
+  "Return the recorded calls in DIR, of bb-events when EVENTS."
+  (split-string (or (bb-agent-tests--file dir (if events "events-calls" "calls")) "") "\n" t))
+
+(defun bb-agent-tests--write-events (dir events)
+  "Write EVENTS for fake-bb-events as follow-events lines in DIR."
+  (with-temp-file (expand-file-name "events.ndjson" dir)
+    (dolist (event events)
+      (insert (json-encode `((Type . "event") (Event . ,event))) "\n"))))
+
+(defun bb-agent-tests--call (dir function)
+  "Call FUNCTION with the fake commands that record into DIR."
+  (let ((process-environment (cons (concat "BB_FAKE_DIR=" dir) process-environment))
         (bb-agent-cli-command (list (expand-file-name "fake-bb" bb-agent-tests--directory)))
         (bb-agent-events-command (list (expand-file-name "fake-bb-events" bb-agent-tests--directory)))
-        (bb-agent-refresh-delay 0.01))
+        (bb-agent-refresh-delay 0.01)
+        (bb-agent--events-version-checked nil)
+        (inhibit-message t))
+    (clrhash bb-agent--cache)
     (unwind-protect
         (funcall function)
-      (bb-agent-events-stop)
+      (bb-agent-list-events-stop)
       (dolist (buffer (buffer-list))
-        (when (buffer-local-value 'bb-agent--refresh-function buffer)
-          (kill-buffer buffer))))))
+        (when (memq (buffer-local-value 'major-mode buffer)
+                    '(bb-agent-thread-mode bb-agent-list-mode bb-agent-compose-mode))
+          (kill-buffer buffer)))
+      (clrhash bb-agent--cache))))
 
 (defmacro bb-agent-tests--with-fake (dir &rest body)
   "Run BODY with the fake commands, binding DIR to their record directory."
@@ -72,181 +215,127 @@
          (bb-agent-tests--call ,dir (lambda () ,@body))
        (delete-directory ,dir t))))
 
-
-;;; Pure functions
-
-(cort-deftest bb-agent/split-lines
-  '((:equal (bb-agent--split-lines "" "a\nb\n") '(("a" "b") . ""))
-    (:equal (bb-agent--split-lines "par" "tial\nnext") '(("partial") . "next"))
-    (:equal (bb-agent--split-lines "rest" "") '(nil . "rest"))))
-
-(cort-deftest bb-agent/list-relevant-p
-  '((:equal (and (bb-agent--list-relevant-p '((Changes "events-appended"))) t) nil)
-    (:equal (and (bb-agent--list-relevant-p '((Changes "events-appended" "title-changed"))) t) t)
-    (:equal (and (bb-agent--list-relevant-p '((Changes "events-appended")
-                                        (Metadata (StatusChange (Status . "idle")))))
-                 t)
-            t)
-    (:equal (and (bb-agent--list-relevant-p '((Changes "interactions-changed")
-                                        (Metadata (HasPendingInteraction . t))))
-                 t)
-            t)))
-
-(cort-deftest bb-agent/thread-entries
-  '((:equal (mapcar #'car (bb-agent--thread-entries
-                           '(((id . "thr_old") (updatedAt . 1))
-                             ((id . "thr_new") (updatedAt . 2))
-                             ((id . "thr_none")))
-                           nil))
-            '("thr_new" "thr_old" "thr_none"))
-    (:equal (substring-no-properties
-             (aref (cadr (bb-agent--thread-entry '((id . "thr_1") (hasPendingInteraction . t)) nil)) 0))
-            "!")
-    (:equal (aref (cadr (bb-agent--thread-entry '((id . "thr_1") (projectId . "proj_1"))
-                                          '(("proj_1" . "demo"))))
-                  2)
-            "demo")
-    (:equal (aref (cadr (bb-agent--thread-entry '((id . "thr_1")) nil)) 4) "thr_1")))
-
-(cort-deftest bb-agent/interactions
-  '((:equal (bb-agent--interaction-label
-             '((payload (kind . "approval")
-                        (subject (kind . "command") (command . "curl -sI https://example.test"))
-                        (reason . "Fetch headers"))))
-            "approval: curl -sI https://example.test: Fetch headers")
-    (:equal (mapcar #'car (bb-agent--interaction-actions '((payload (kind . "approval")))))
-            '("approve" "deny"))
-    (:equal (bb-agent--interaction-actions '((payload (kind . "question")))) nil)))
-
-(cort-deftest bb-agent/error-message
-  '((:equal (bb-agent--error-message '(vow-process-failed ("bb" "thread" "show" "thr_x" "--json")
-                                                    exit 1 "Error: HTTP 404\n"))
-            "bb thread show exited with 1: Error: HTTP 404")))
-
-
-;;; Against the fake commands
-
 (defun bb-agent-tests--list ()
-  "Open the thread list and return its ids, the events state and the events args."
+  "Open the thread list and return its threads in order and its follow state."
   (bb-agent-tests--with-fake dir
     (bb-agent)
-    (let ((buffer (get-buffer bb-agent--thread-list-buffer-name)))
-      (bb-agent-tests--wait (lambda () (buffer-local-value 'tabulated-list-entries buffer)))
-      (bb-agent-tests--wait (lambda () (eq bb-agent--events-state 'connected)))
-      (list (mapcar #'car (buffer-local-value 'tabulated-list-entries buffer))
-            bb-agent--events-state
-            (string-trim (or (bb-agent-tests--file dir "events-args") ""))))))
+    (let ((buffer (get-buffer bb-agent-list-buffer-name)))
+      (bb-agent-tests--wait (lambda () (buffer-local-value 'bb-agent-list--threads buffer)))
+      (bb-agent-tests--wait (lambda () (eq bb-agent-list--events-state 'live)))
+      (with-current-buffer buffer
+        (goto-char (point-min))
+        (let (ids)
+          (while (not (eobp))
+            (when-let* ((id (get-text-property (point) 'bb-agent-thread))) (push id ids))
+            (forward-line 1))
+          (list (nreverse ids) bb-agent-list--events-state
+                (and (string-match-p "? Newer thread" (buffer-string)) t)))))))
 
-(defun bb-agent-tests--list-refreshes-on-change ()
-  "Return how many times the thread list was fetched before and after a change."
+(defun bb-agent-tests--thread ()
+  "Open a thread and return its text once the events arrived, and the calls."
   (bb-agent-tests--with-fake dir
-    (bb-agent)
-    (let ((buffer (get-buffer bb-agent--thread-list-buffer-name))
-          (count (lambda ()
-                   (cl-count-if (lambda (line) (string-prefix-p "thread list" line))
-                                (split-string (or (bb-agent-tests--file dir "calls") "") "\n")))))
-      (bb-agent-tests--wait (lambda () (buffer-local-value 'tabulated-list-entries buffer)))
-      (bb-agent-tests--wait (lambda () (eq bb-agent--events-state 'connected)))
-      (bb-agent-tests--wait (lambda () (not (or (buffer-local-value 'bb-agent--refresh-running buffer)
-                                          (buffer-local-value 'bb-agent--refresh-timer buffer)))))
-      (let ((before (funcall count)))
-        (bb-agent--dispatch-line
-         "{\"Type\":\"changed\",\"Entity\":\"thread\",\"Id\":\"thr_1\",\"Changes\":[\"events-appended\"]}")
-        (accept-process-output nil 0.2)
-        (let ((after-appended (funcall count)))
-          (bb-agent--dispatch-line
-           "{\"Type\":\"changed\",\"Entity\":\"thread\",\"Id\":\"thr_1\",\"Metadata\":{\"HasPendingInteraction\":true},\"Changes\":[\"interactions-changed\"]}")
-          (bb-agent-tests--wait (lambda () (> (funcall count) after-appended)))
-          (list before after-appended (funcall count)))))))
+    (bb-agent-tests--write-events dir (bb-agent-tests--events))
+    (let ((buffer (bb-agent-thread-open "thr_1")))
+      (bb-agent-tests--wait (lambda () (string-match-p "Fixed the Makefile"
+                                                       (with-current-buffer buffer (buffer-string)))))
+      (bb-agent-tests--wait (lambda () (buffer-local-value 'bb-agent-thread--meta buffer)))
+      (list (and (string-match-p "Fixed the Makefile" (with-current-buffer buffer (buffer-string))) t)
+            (with-current-buffer buffer (and (string-match-p "feature" (bb-agent-thread--header)) t))
+            (seq-find (lambda (line) (string-prefix-p "threads" line)) (bb-agent-tests--calls dir t))
+            (and (member "thread read thr_1" (bb-agent-tests--calls dir)) t)
+            (and (bb-agent-compose--buffer "thr_1") t)))))
 
-(defun bb-agent-tests--thread-follows-log ()
-  "Open a thread, change its log, notify, and return the buffer text twice."
+(defun bb-agent-tests--resolve (decision)
+  "Answer a pending approval with DECISION and return the recorded call."
   (bb-agent-tests--with-fake dir
-    (with-temp-file (expand-file-name "log" dir)
-      (insert "── User ──\nhello\n"))
-    (bb-agent-thread-open "thr_1")
-    (let ((buffer (car (bb-agent--thread-buffers "thr_1"))))
-      (bb-agent-tests--wait (lambda () (> (buffer-size buffer) 0)))
-      (let ((first (with-current-buffer buffer (buffer-string))))
-        (with-temp-file (expand-file-name "log" dir)
-          (insert "── User ──\nhello\n── Assistant ──\nhi\n"))
-        (bb-agent--dispatch-line
-         "{\"Type\":\"changed\",\"Entity\":\"thread\",\"Id\":\"thr_1\",\"Changes\":[\"events-appended\"]}")
-        (bb-agent-tests--wait (lambda () (string-match-p "hi" (with-current-buffer buffer (buffer-string)))))
-        (list first (with-current-buffer buffer (buffer-string)))))))
+    (bb-agent-tests--write-events dir (list (bb-agent-tests--approval-event 1 "pending")))
+    (let ((buffer (bb-agent-thread-open "thr_1")))
+      (bb-agent-tests--wait (lambda () (with-current-buffer buffer
+                                         (bb-agent-timeline-pending-interactions bb-agent-thread--timeline))))
+      (with-current-buffer buffer
+        (bb-agent-thread--timeline-action 'resolve "pint_1" decision))
+      (bb-agent-tests--wait
+       (lambda () (seq-find (lambda (line) (string-match-p "interactions\\|resolve" line))
+                            (append (bb-agent-tests--calls dir) (bb-agent-tests--calls dir t))))))))
 
-(defun bb-agent-tests--send ()
-  "Send a message that starts with a dash and return what the fake bb received."
+(defun bb-agent-tests--send (running steer)
+  "Send a message to a thread that is RUNNING, with STEER, and return the call and text."
   (bb-agent-tests--with-fake dir
-    (bb-agent-thread-send "thr_1" "--not an option")
-    (bb-agent-tests--wait (lambda () (bb-agent-tests--file dir "message")))
-    (let ((path (string-trim (bb-agent-tests--file dir "message.path"))))
-      (bb-agent-tests--wait (lambda () (not (file-exists-p path))))
-      (list (bb-agent-tests--file dir "message")
-            (string-trim (bb-agent-tests--file dir "message.mode"))
-            (file-exists-p path)))))
+    (cl-letf (((symbol-function 'bb-agent-thread-running-p) (lambda (_) running)))
+      (with-current-buffer (bb-agent-compose--buffer "thr_1")
+        (insert "-n is not an option")
+        (bb-agent-compose--set :model "claude-haiku-5-5")
+        (bb-agent-compose--set :plan t)
+        (bb-agent-compose-send steer)
+        (bb-agent-tests--wait (lambda () (bb-agent-tests--file dir "message")))
+        (bb-agent-tests--wait (lambda () (= (buffer-size) 0)))
+        (list (seq-find (lambda (line) (string-prefix-p "thread tell" line)) (bb-agent-tests--calls dir))
+              (bb-agent-tests--file dir "message")
+              (string-trim (bb-agent-tests--file dir "message.mode"))
+              (buffer-size))))))
 
-(defun bb-agent-tests--respond ()
-  "Approve the pending interaction and return the call the fake bb received."
+(defun bb-agent-tests--spawn (environment)
+  "Start a new thread in ENVIRONMENT and return the spawn call."
   (bb-agent-tests--with-fake dir
-    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "approve")))
-      (bb-agent-thread-respond "thr_1"))
-    (bb-agent-tests--wait (lambda () (string-match-p "interactions approve"
-                                               (or (bb-agent-tests--file dir "calls") ""))))
-    (car (seq-filter (lambda (line) (string-match-p "interactions approve" line))
-                     (split-string (bb-agent-tests--file dir "calls") "\n")))))
+    (with-temp-file (expand-file-name "events.ndjson" dir))
+    (with-current-buffer (get-buffer-create "*bb new thread*")
+      (bb-agent-compose-mode)
+      (bb-agent-compose--set :project "proj_1")
+      (bb-agent-compose--set :machine "host-a")
+      (bb-agent-compose--set :environment environment)
+      (insert "write a test")
+      (bb-agent-compose-send nil))
+    (bb-agent-tests--wait (lambda () (bb-agent-thread-buffer "thr_new")))
+    (list (replace-regexp-in-string "--prompt-file [^ ]+" "--prompt-file F"
+                                    (seq-find (lambda (line) (string-prefix-p "thread spawn" line))
+                                              (bb-agent-tests--calls dir)))
+          (bb-agent-tests--file dir "prompt"))))
 
-(defun bb-agent-tests--spawn ()
-  "Start a thread and return the prompt the fake bb received and the buffer."
+(defun bb-agent-tests--old-events ()
+  "Return the error that an old bb-events gives."
   (bb-agent-tests--with-fake dir
-    (with-temp-file (expand-file-name "log" dir)
-      (insert "started\n"))
-    (bb-agent-thread-spawn "proj_1" "host-a" "write a test")
-    (bb-agent-tests--wait (lambda () (bb-agent--thread-buffers "thr_new")))
-    (list (bb-agent-tests--file dir "prompt")
-          (and (bb-agent--thread-buffers "thr_new") t))))
+    (with-temp-file (expand-file-name "events-version" dir) (insert "0.1.0\n"))
+    (condition-case err (progn (bb-agent) 'opened)
+      (user-error (error-message-string err)))))
 
-(defun bb-agent-tests--missing-commands ()
-  "Open the thread list with missing commands and return what it shows."
-  (let ((bb-agent-cli-command '("bb-agent-tests-no-such-bb"))
-        (bb-agent-events-command '("bb-agent-tests-no-such-bb-events"))
-        (inhibit-message t))
-    (unwind-protect
-        (progn
-          (bb-agent)
-          (let ((buffer (get-buffer bb-agent--thread-list-buffer-name)))
-            (bb-agent-tests--wait (lambda () (not (buffer-local-value 'bb-agent--refresh-running buffer))))
-            (list (and buffer t)
-                  bb-agent--events-state
-                  (and (string-match-p "bb-agent-tests-no-such-bb-events" bb-agent--events-detail) t))))
-      (bb-agent-events-stop)
-      (when (get-buffer bb-agent--thread-list-buffer-name)
-        (kill-buffer bb-agent--thread-list-buffer-name)))))
-
-(cort-deftest bb-agent/missing-commands
-  '((:equal (bb-agent-tests--missing-commands) '(t stopped t))))
+(cort-deftest bb-agent/queue-card
+  '((:equal (with-temp-buffer
+              (bb-agent-thread--insert-queue
+               '(((id . "qmsg_1") (content . (((type . "text") (text . "Reply done"))))
+                  (waitingOn . ((kind . "plugin") (reason . "6 of 6 running on host h"))))))
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "\n  Queued (1)\n    Reply done  — waiting: 6 of 6 running on host h\n    [Send now] [Steer now] [Delete] \n")))
 
 (cort-deftest bb-agent/list
-  '((:equal (bb-agent-tests--list)
-            '(("thr_2" "thr_1") connected "changes follow-changes --targets Kind=thread-list"))))
+  '((:equal (bb-agent-tests--list) '(("thr_2" "thr_1") live t))))
 
-(cort-deftest bb-agent/list-refreshes-on-change
-  '((:equal (let ((counts (bb-agent-tests--list-refreshes-on-change)))
-              (list (= (nth 0 counts) (nth 1 counts))
-                    (> (nth 2 counts) (nth 1 counts))))
-            '(t t))))
+(cort-deftest bb-agent/thread-follows-events
+  '((:equal (bb-agent-tests--thread)
+            '(t t "threads follow-events --thread-id thr_1 --after-seq 0" t t))))
 
-(cort-deftest bb-agent/thread-follows-log
-  '((:equal (bb-agent-tests--thread-follows-log)
-            '("── User ──\nhello\n" "── User ──\nhello\n── Assistant ──\nhi\n"))))
+(cort-deftest bb-agent/resolve
+  '((:equal (bb-agent-tests--resolve "allow_once") "thread interactions approve pint_1 thr_1")
+    (:equal (bb-agent-tests--resolve "deny") "thread interactions deny pint_1 thr_1")
+    (:equal (bb-agent-tests--resolve "allow_for_session")
+            "interactions resolve-interaction --thread-id thr_1 --interaction-id pint_1 --decision allow_for_session")))
 
 (cort-deftest bb-agent/send
-  '((:equal (bb-agent-tests--send) '("--not an option" "600" nil))))
-
-(cort-deftest bb-agent/respond
-  '((:equal (bb-agent-tests--respond) "thread interactions approve pint_1 thr_1")))
+  '((:equal (replace-regexp-in-string "--message-file [^ ]+" "--message-file F" (car (bb-agent-tests--send nil nil)))
+            "thread tell thr_1 --message-file F --mode auto --model claude-haiku-5-5 --plan --json")
+    (:equal (cdr (bb-agent-tests--send nil nil)) '("-n is not an option" "600" 0))
+    (:equal (replace-regexp-in-string "--message-file [^ ]+" "--message-file F" (car (bb-agent-tests--send t nil)))
+            "thread tell thr_1 --message-file F --mode queue --model claude-haiku-5-5 --plan --json")
+    (:equal (replace-regexp-in-string "--message-file [^ ]+" "--message-file F" (car (bb-agent-tests--send t t)))
+            "thread tell thr_1 --message-file F --mode steer --model claude-haiku-5-5 --plan --json")))
 
 (cort-deftest bb-agent/spawn
-  '((:equal (bb-agent-tests--spawn) '("write a test" t))))
+  '((:equal (bb-agent-tests--spawn 'checkout)
+            '("thread spawn --prompt-file F --project proj_1 --machine host-a --environment-provider project-checkout --json"
+              "write a test"))
+    (:equal (car (bb-agent-tests--spawn 'worktree))
+            "thread spawn --prompt-file F --project proj_1 --machine host-a --new-environment worktree --json")))
+
+(cort-deftest bb-agent/old-bb-events
+  '((:equal (bb-agent-tests--old-events) "The bb-events 0.1.0 is too old; bb-agent needs 0.3.0 or newer")))
 
 ;;; bb-agent-tests.el ends here

@@ -1,0 +1,456 @@
+;;; bb-agent-compose.el --- The bb composer  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Naoya Yamashita
+
+;; Author: Naoya Yamashita <conao3@gmail.com>
+;; URL: https://github.com/conao3/bb-agent.el
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; The composer below a thread, and the composer of a new thread.  It
+;; carries the choices of the GUI's prompt box: model, reasoning level,
+;; permission mode, Plan, fast mode, attachments and a scheduled send,
+;; and for a new thread the project, machine, environment and branch.
+;; `@' completes files of the thread's environment, and `/' at the
+;; start completes the agent's slash commands.
+
+;;; Code:
+
+(require 'bb-agent-core)
+
+(defvar bb-agent-thread--meta)
+(declare-function bb-agent-thread-running-p "bb-agent-thread")
+(declare-function bb-agent-thread-open "bb-agent-thread")
+(declare-function bb-agent-thread-buffer "bb-agent-thread")
+
+(defcustom bb-agent-compose-followup 'queue
+  "What sending to a working thread does, as the GUI's followup setting.
+`queue' adds the message as the next turn, and \\[universal-argument]
+steers the running turn with it; `steer' does the opposite."
+  :type '(choice (const queue) (const steer))
+  :group 'bb-agent)
+
+(defcustom bb-agent-compose-height 8
+  "Height of the composer window below a thread."
+  :type 'natnum
+  :group 'bb-agent)
+
+(defconst bb-agent-compose-permission-modes
+  '(("Accept Edits" . "accept-edits") ("Approve for me" . "auto") ("Full Access" . "full"))
+  "The GUI's permission modes and their CLI values.")
+
+(defvar-local bb-agent-compose-thread-id nil
+  "Thread that the composer sends to, or nil for a new thread.")
+
+(defvar-local bb-agent-compose--settings nil
+  "Plist of the composer's choices.
+Keys: :provider :model :model-name :reasoning :permission :plan :fast
+:files :send-at, and for a new thread :project :machine :environment
+:base-branch.")
+
+(defun bb-agent-compose--get (key)
+  "Return the composer setting KEY."
+  (plist-get bb-agent-compose--settings key))
+
+(defun bb-agent-compose--set (key value)
+  "Set the composer setting KEY to VALUE."
+  (setq bb-agent-compose--settings (plist-put bb-agent-compose--settings key value))
+  (force-mode-line-update))
+
+(defun bb-agent-compose--thread-meta ()
+  "Return `bb thread show' of the composer's thread, from its buffer."
+  (when-let* ((buffer (and bb-agent-compose-thread-id (bb-agent-thread-buffer bb-agent-compose-thread-id))))
+    (buffer-local-value 'bb-agent-thread--meta buffer)))
+
+(defun bb-agent-compose--provider ()
+  "Return the provider id that the composer's message goes to."
+  (or (bb-agent-compose--get :provider)
+      (alist-get 'providerId (alist-get 'thread (bb-agent-compose--thread-meta)))))
+
+(defun bb-agent-compose--header ()
+  "Return the header line of the composer."
+  (let ((new (null bb-agent-compose-thread-id)))
+    (concat
+     " "
+     (string-join
+      (delq nil
+            (list
+             (propertize (if new "New thread" "Message") 'face 'bold)
+             (when new
+               (format "project: %s" (if (bb-agent-compose--get :project)
+                                         (bb-agent--name-of (bb-agent-compose--get :project) (bb-agent--projects))
+                                       "none")))
+             (when new (format "machine: %s" (bb-agent--short-machine (bb-agent-compose--get :machine))))
+             (when (and new (bb-agent-compose--get :project))
+               (format "env: %s" (pcase (bb-agent-compose--get :environment)
+                                   ('worktree "worktree") (_ "checkout"))))
+             (when (bb-agent-compose--get :base-branch)
+               (format "branch: %s" (bb-agent-compose--get :base-branch)))
+             (format "model: %s" (or (bb-agent-compose--get :model-name)
+                                     (bb-agent-compose--get :model)
+                                     (if new (or (bb-agent-compose--get :provider) "default") "thread's")))
+             (when (bb-agent-compose--get :reasoning) (format "reasoning: %s" (bb-agent-compose--get :reasoning)))
+             (when (bb-agent-compose--get :permission)
+               (car (rassoc (bb-agent-compose--get :permission) bb-agent-compose-permission-modes)))
+             (when (bb-agent-compose--get :plan) (propertize "Plan" 'face 'warning))
+             (when (bb-agent-compose--get :fast) "fast")
+             (when (bb-agent-compose--get :files) (format "%d attached" (length (bb-agent-compose--get :files))))
+             (when (bb-agent-compose--get :send-at) (format "send at %s" (bb-agent-compose--get :send-at)))
+             (substitute-command-keys
+              (if new "\\[bb-agent-compose-send] start" "\\[bb-agent-compose-send] send"))))
+      "  ·  "))))
+
+
+;;; Choices
+
+(defun bb-agent-compose-choose-model ()
+  "Choose the model, and for a new thread the provider, of the message."
+  (interactive)
+  (let* ((new (null bb-agent-compose-thread-id))
+         (provider (if new
+                       (let ((providers (mapcar (lambda (provider)
+                                                  (cons (or (alist-get 'name provider) (alist-get 'id provider))
+                                                        (alist-get 'id provider)))
+                                                (bb-agent--providers))))
+                         (cdr (assoc (completing-read "Provider: " providers nil t) providers)))
+                     (or (bb-agent-compose--provider) (user-error "The thread's provider is not known yet"))))
+         (models (mapcar (lambda (model)
+                           (cons (format "%s (%s)" (or (alist-get 'displayName model) (alist-get 'id model))
+                                         (alist-get 'id model))
+                                 model))
+                         (bb-agent--provider-models provider)))
+         (model (cdr (assoc (completing-read "Model: " models nil t) models))))
+    (bb-agent-compose--set :provider (if new provider (bb-agent-compose--get :provider)))
+    (bb-agent-compose--set :model (alist-get 'id model))
+    (bb-agent-compose--set :model-name (alist-get 'displayName model))
+    (bb-agent-compose--set :reasoning nil)))
+
+(defun bb-agent-compose-choose-reasoning ()
+  "Choose the reasoning level of the message."
+  (interactive)
+  (let* ((provider (or (bb-agent-compose--provider) (user-error "Choose a model first")))
+         (levels (alist-get 'reasoningLevels (seq-find (lambda (item) (equal (alist-get 'id item) provider))
+                                                       (bb-agent--providers))))
+         (choices (cons '("Default" . nil)
+                        (mapcar (lambda (level) (cons (alist-get 'label level) (alist-get 'id level))) levels))))
+    (bb-agent-compose--set :reasoning (cdr (assoc (completing-read "Reasoning: " choices nil t) choices)))))
+
+(defun bb-agent-compose-choose-permission ()
+  "Choose the permission mode of the message."
+  (interactive)
+  (let ((choices (cons '("Thread's default" . nil) bb-agent-compose-permission-modes)))
+    (bb-agent-compose--set :permission (cdr (assoc (completing-read "Permission mode: " choices nil t) choices)))))
+
+(defun bb-agent-compose-toggle-plan ()
+  "Toggle sending the message in Plan mode."
+  (interactive)
+  (bb-agent-compose--set :plan (not (bb-agent-compose--get :plan))))
+
+(defun bb-agent-compose-toggle-fast ()
+  "Toggle the provider's fast service tier for the message."
+  (interactive)
+  (bb-agent-compose--set :fast (not (bb-agent-compose--get :fast))))
+
+(defun bb-agent-compose-attach (file)
+  "Attach FILE to the message; images are sent as images."
+  (interactive "fAttach file: ")
+  (bb-agent-compose--set :files (append (bb-agent-compose--get :files) (list (expand-file-name file)))))
+
+(defun bb-agent-compose-clear-attachments ()
+  "Remove the attachments of the message."
+  (interactive)
+  (bb-agent-compose--set :files nil))
+
+(defun bb-agent-compose-send-later (when)
+  "Schedule the message for WHEN, such as 30m, 2h or an ISO time; empty clears it."
+  (interactive (list (read-string "Send at (30s, 10m, 2h, 7d or ISO time; empty: now): ")))
+  (bb-agent-compose--set :send-at (unless (string-empty-p (string-trim when)) (string-trim when))))
+
+(defun bb-agent-compose-choose-project ()
+  "Choose the project of the new thread."
+  (interactive)
+  (let* ((projects (cons '("No project" . nil)
+                         (mapcar (lambda (project) (cons (alist-get 'name project) (alist-get 'id project)))
+                                 (bb-agent--projects))))
+         (project (cdr (assoc (completing-read "Project: " projects nil t) projects))))
+    (bb-agent-compose--set :project project)
+    (bb-agent-compose--set :base-branch nil)))
+
+(defun bb-agent-compose-choose-machine ()
+  "Choose the machine of the new thread."
+  (interactive)
+  (let ((names (mapcar (lambda (machine) (alist-get 'name machine)) (bb-agent--machines))))
+    (bb-agent-compose--set :machine (completing-read "Machine: " names nil t nil nil
+                                                     (bb-agent-compose--get :machine)))))
+
+(defun bb-agent-compose-choose-environment ()
+  "Choose where the new thread works: the project checkout or a new worktree."
+  (interactive)
+  (let ((choices '(("Project checkout" . checkout) ("Worktree" . worktree))))
+    (bb-agent-compose--set :environment (cdr (assoc (completing-read "Environment: " choices nil t) choices)))))
+
+(defun bb-agent-compose-choose-branch (branch)
+  "Start the new thread from BRANCH; empty means the current branch."
+  (interactive (list (read-string "Start from branch (empty: current): " (bb-agent-compose--get :base-branch))))
+  (bb-agent-compose--set :base-branch (unless (string-empty-p (string-trim branch)) (string-trim branch))))
+
+
+;;; Completion
+
+(defun bb-agent-compose--environment-id ()
+  "Return the environment of the composer's thread, or nil."
+  (alist-get 'id (alist-get 'environment (bb-agent-compose--thread-meta))))
+
+(defun bb-agent-compose--paths (query)
+  "Return the paths matching QUERY in the composer's environment or project."
+  (let* ((environment (bb-agent-compose--environment-id))
+         (project (bb-agent-compose--get :project))
+         (output (cond
+                  (environment (vow-wait (bb-agent--run-json "environment" "paths" environment
+                                                             "--query" query)))
+                  (project (vow-wait (bb-agent--run-json "project" "paths" project "--query" query))))))
+    (mapcar (lambda (entry) (alist-get 'path entry)) (alist-get 'paths output))))
+
+(defun bb-agent-compose--commands ()
+  "Return the slash commands of the composer's thread."
+  (when bb-agent-compose-thread-id
+    (mapcar (lambda (command) (alist-get 'name command))
+            (alist-get 'commands (bb-agent--cached-json "thread" "commands" bb-agent-compose-thread-id)))))
+
+(defun bb-agent-compose-completion-at-point ()
+  "Complete `@' file mentions and `/' slash commands."
+  (cond
+   ((save-excursion (re-search-backward "@\\([^ \t\n]*\\)\\=" (line-beginning-position) t))
+    (let ((start (match-beginning 1))
+          (end (point)))
+      (list start end
+            (completion-table-with-cache (lambda (query) (bb-agent-compose--paths query)))
+            :exclusive 'no)))
+   ((save-excursion (re-search-backward "\\`/\\([^ \t\n]*\\)\\=" nil t))
+    (let ((start (match-beginning 1))
+          (end (point)))
+      (list start end (bb-agent-compose--commands) :exclusive 'no)))))
+
+
+;;; Sending
+
+(defun bb-agent-compose--file-args ()
+  "Return the CLI arguments of the attachments."
+  (mapcan (lambda (file)
+            (list (if (string-match-p (image-file-name-regexp) file) "--image" "--file") file))
+          (bb-agent-compose--get :files)))
+
+(defun bb-agent-compose--execution-args ()
+  "Return the CLI arguments of the composer's choices for the message."
+  (append
+   (when (bb-agent-compose--get :model) (list "--model" (bb-agent-compose--get :model)))
+   (when (bb-agent-compose--get :reasoning) (list "--reasoning-level" (bb-agent-compose--get :reasoning)))
+   (when (bb-agent-compose--get :permission) (list "--permission-mode" (bb-agent-compose--get :permission)))
+   (when (bb-agent-compose--get :plan) (list "--plan"))
+   (when (bb-agent-compose--get :fast) (list "--service-tier" "fast"))
+   (when (bb-agent-compose--get :send-at) (list "--send-at" (bb-agent-compose--get :send-at)))
+   (bb-agent-compose--file-args)))
+
+(defun bb-agent-compose--sent ()
+  "Clear the composer after a message was sent."
+  (let ((inhibit-read-only t))
+    (erase-buffer))
+  (bb-agent-compose--set :files nil)
+  (bb-agent-compose--set :send-at nil)
+  (bb-agent-compose--set :plan nil))
+
+(defun bb-agent-compose-send (steer)
+  "Send the message.
+To a working thread, the message is queued as its next turn, or with
+STEER (\\[universal-argument]) it steers the running turn, as
+`bb-agent-compose-followup' says.  In a new thread's composer, start
+the thread."
+  (interactive "P")
+  (let ((text (string-trim (buffer-string)))
+        (buffer (current-buffer)))
+    (when (string-empty-p text)
+      (user-error "Write a message first"))
+    (if (null bb-agent-compose-thread-id)
+        (bb-agent-compose--spawn text)
+      (let* ((id bb-agent-compose-thread-id)
+             (running (bb-agent-thread-running-p id))
+             (mode (cond ((not running) "auto")
+                         ((eq (not steer) (eq bb-agent-compose-followup 'queue)) "queue")
+                         (t "steer"))))
+        (bb-agent--action
+         (bb-agent--with-text-file
+          text (lambda (file)
+                 (apply #'bb-agent--run-json "thread" "tell" id "--message-file" file "--mode" mode
+                        (bb-agent-compose--execution-args))))
+         (lambda (output)
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer (bb-agent-compose--sent)))
+           (message "bb: %s" (pcase (alist-get 'delivery output)
+                               ("queued" "queued as the next turn")
+                               (_ (if (equal mode "steer") "steered the running turn" "sent"))))))))))
+
+(defun bb-agent-compose--spawn (text)
+  "Start a new thread with the prompt TEXT from the composer's choices."
+  (let* ((buffer (current-buffer))
+         (project (bb-agent-compose--get :project))
+         (machine (or (bb-agent-compose--get :machine) (user-error "Choose a machine (C-c C-h)")))
+         (args (append
+                (when project (list "--project" project))
+                (list "--machine" machine)
+                (when project
+                  (if (eq (bb-agent-compose--get :environment) 'worktree)
+                      (list "--new-environment" "worktree")
+                    (list "--environment-provider" "project-checkout")))
+                (when (bb-agent-compose--get :base-branch) (list "--base-branch" (bb-agent-compose--get :base-branch)))
+                (when (bb-agent-compose--get :provider) (list "--provider" (bb-agent-compose--get :provider)))
+                (bb-agent-compose--execution-args))))
+    (bb-agent--action
+     (bb-agent--with-text-file
+      text (lambda (file) (apply #'bb-agent--run-json "thread" "spawn" "--prompt-file" file args)))
+     (lambda (output)
+       (let ((id (or (alist-get 'id output) (alist-get 'id (alist-get 'thread output)))))
+         (when (buffer-live-p buffer)
+           (let ((window (get-buffer-window buffer)))
+             (kill-buffer buffer)
+             (when (window-live-p window)
+               (select-window window))))
+         (bb-agent-thread-open id))))))
+
+(defun bb-agent-compose-stop ()
+  "Stop the turn that the composer's thread runs."
+  (interactive)
+  (when bb-agent-compose-thread-id
+    (let ((id bb-agent-compose-thread-id))
+      (bb-agent--action (bb-agent--run "thread" "stop" id) (lambda (_) (message "bb: stopped"))))))
+
+(defun bb-agent-compose-back ()
+  "Go back to the thread above the composer."
+  (interactive)
+  (if-let* ((buffer (and bb-agent-compose-thread-id (bb-agent-thread-buffer bb-agent-compose-thread-id)))
+            (window (get-buffer-window buffer)))
+      (select-window window)
+    (other-window 1)))
+
+
+;;; Queue
+
+(defun bb-agent-compose-queue ()
+  "Show the queued messages of the composer's thread."
+  (interactive)
+  (let ((id (or bb-agent-compose-thread-id (user-error "A new thread has no queue"))))
+    (bb-agent--action
+     (bb-agent--run-json "thread" "queue" "list" id)
+     (lambda (queue)
+       (if (null queue)
+           (message "bb: nothing is queued")
+         (let* ((choices (mapcar (lambda (entry)
+                                   (cons (truncate-string-to-width
+                                          (replace-regexp-in-string
+                                           "\n" " " (format "%s" (or (alist-get 'text entry)
+                                                                     (alist-get 'message entry) "")))
+                                          70 nil nil "…")
+                                         (alist-get 'id entry)))
+                                 queue))
+                (entry (cdr (assoc (completing-read "Queued message: " choices nil t) choices)))
+                (action (completing-read "Do: " '("send now" "steer now" "delete") nil t)))
+           (bb-agent--action
+            (pcase action
+              ("send now" (bb-agent--run "thread" "queue" "send" id entry))
+              ("steer now" (bb-agent--run "thread" "queue" "send" id entry "--mode" "steer"))
+              (_ (bb-agent--run "thread" "queue" "delete" id entry)))
+            (lambda (_) (message "bb: %s" action)))))))))
+
+
+;;; Mode and entry
+
+(defvar-keymap bb-agent-compose-mode-map
+  :doc "Keymap of `bb-agent-compose-mode'."
+  "C-c C-c" #'bb-agent-compose-send
+  "C-c C-m" #'bb-agent-compose-choose-model
+  "C-c C-r" #'bb-agent-compose-choose-reasoning
+  "C-c C-p" #'bb-agent-compose-choose-permission
+  "C-c C-t" #'bb-agent-compose-toggle-plan
+  "C-c C-f" #'bb-agent-compose-toggle-fast
+  "C-c C-a" #'bb-agent-compose-attach
+  "C-c C-l" #'bb-agent-compose-send-later
+  "C-c C-q" #'bb-agent-compose-queue
+  "C-c C-s" #'bb-agent-compose-stop
+  "C-c C-o" #'bb-agent-compose-choose-project
+  "C-c C-h" #'bb-agent-compose-choose-machine
+  "C-c C-e" #'bb-agent-compose-choose-environment
+  "C-c C-b" #'bb-agent-compose-choose-branch
+  "C-c C-k" #'bb-agent-compose-clear-attachments
+  "C-c C-z" #'bb-agent-compose-back)
+
+(define-derived-mode bb-agent-compose-mode text-mode "bb compose"
+  "Major mode of the bb composer.
+\\{bb-agent-compose-mode-map}"
+  (setq-local header-line-format '(:eval (bb-agent-compose--header)))
+  (add-hook 'completion-at-point-functions #'bb-agent-compose-completion-at-point nil t))
+
+(defun bb-agent-compose--find (thread-id)
+  "Return the composer buffer of THREAD-ID, or nil."
+  (seq-find (lambda (buffer)
+              (and (eq (buffer-local-value 'major-mode buffer) 'bb-agent-compose-mode)
+                   (equal (buffer-local-value 'bb-agent-compose-thread-id buffer) thread-id)))
+            (buffer-list)))
+
+(defun bb-agent-compose--buffer (thread-id)
+  "Return the composer buffer of THREAD-ID, creating it."
+  (or (bb-agent-compose--find thread-id)
+      (with-current-buffer (generate-new-buffer (format "*bb compose: %s*" thread-id))
+        (bb-agent-compose-mode)
+        (setq bb-agent-compose-thread-id thread-id)
+        (current-buffer))))
+
+(defun bb-agent-compose-show (thread-id thread-buffer &optional no-select)
+  "Show the composer of THREAD-ID below the window of THREAD-BUFFER.
+With NO-SELECT, keep the thread's window selected."
+  (let* ((buffer (bb-agent-compose--buffer thread-id))
+         (thread-window (or (get-buffer-window thread-buffer) (selected-window)))
+         (below (window-in-direction 'below thread-window))
+         (window (or (get-buffer-window buffer)
+                     (when (and below (eq (buffer-local-value 'major-mode (window-buffer below))
+                                          'bb-agent-compose-mode))
+                       (set-window-buffer below buffer)
+                       below)
+                     (with-selected-window thread-window
+                       (display-buffer buffer
+                                       `((display-buffer-below-selected)
+                                         (window-height . ,bb-agent-compose-height)))))))
+    (when (and window (not no-select))
+      (select-window window))
+    buffer))
+
+;;;###autoload
+(defun bb-agent-new-thread ()
+  "Start a new bb thread.
+Choose its project, machine and model, write the prompt, and send it."
+  (interactive)
+  (let ((buffer (get-buffer-create "*bb new thread*")))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'bb-agent-compose-mode)
+        (bb-agent-compose-mode)
+        (setq bb-agent-compose-thread-id nil)
+        (bb-agent-compose--set :machine (bb-agent--local-machine))
+        (bb-agent-compose--set :environment 'checkout)))
+    (pop-to-buffer buffer)
+    (message "%s" (substitute-command-keys
+                   "Project \\[bb-agent-compose-choose-project], machine \\[bb-agent-compose-choose-machine], environment \\[bb-agent-compose-choose-environment], model \\[bb-agent-compose-choose-model]; start with \\[bb-agent-compose-send]"))))
+
+(provide 'bb-agent-compose)
+
+;;; bb-agent-compose.el ends here
