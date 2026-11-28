@@ -272,10 +272,12 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
     (mapcar (lambda (entry) (alist-get 'path entry)) (alist-get 'paths output))))
 
 (defun bb-agent-compose--commands ()
-  "Return the slash commands of the composer's thread as (NAME . DESCRIPTION)."
+  "Return the slash commands of the composer's thread as (NAME . DESCRIPTION).
+They are the agent's commands and the GUI's own handoff."
   (when bb-agent-compose-thread-id
-    (mapcar (lambda (command) (cons (alist-get 'name command) (alist-get 'description command)))
-            (alist-get 'commands (bb-agent--cached-json "thread" "commands" bb-agent-compose-thread-id)))))
+    (cons '("handoff" . "Hand off to a new thread")
+          (mapcar (lambda (command) (cons (alist-get 'name command) (alist-get 'description command)))
+                  (alist-get 'commands (bb-agent--cached-json "thread" "commands" bb-agent-compose-thread-id))))))
 
 (defun bb-agent-compose-completion-at-point ()
   "Complete `@' file mentions and `/' slash commands."
@@ -341,6 +343,8 @@ the thread."
     (cond
      ((null bb-agent-compose-thread-id)
       (bb-agent-compose--spawn text))
+     ((string-match "\\`/handoff\\(?:[ \t\n]+\\|\\'\\)" text)
+      (bb-agent-compose--handoff (substring text (match-end 0))))
      ((bb-agent-compose--get :edit)
       (let ((id bb-agent-compose-thread-id))
         (message "bb: editing the message...")
@@ -417,6 +421,44 @@ again from there."
              (when (window-live-p window)
                (select-window window))))
          (bb-agent-thread-open id))))))
+
+(defun bb-agent-compose--handoff (follow-up)
+  "Hand the composer's thread off to a new thread, then send FOLLOW-UP there.
+The new thread works in the same environment, section and parent, with
+the prompt the GUI's Handoff writes: Continue from @thread:ID."
+  (let* ((buffer (current-buffer))
+         (source bb-agent-compose-thread-id)
+         (meta (buffer-local-value 'bb-agent-thread--meta (bb-agent-thread-buffer source)))
+         (thread (alist-get 'thread meta))
+         (environment (alist-get 'environment meta))
+         (execution (bb-agent-compose--thread-execution))
+         (prompt (concat "Continue from @thread:" source
+                         (if (string-empty-p (string-trim follow-up)) "" (concat "\n\n" follow-up))))
+         (args (append
+                (list "--project" (alist-get 'projectId thread)
+                      "--environment" (alist-get 'id environment)
+                      "--provider" (or (bb-agent-compose--get :provider) (alist-get 'providerId thread)))
+                (when-let* ((host (alist-get 'hostId environment))) (list "--machine" host))
+                (when-let* ((section (alist-get 'sectionId thread))) (list "--section" section))
+                (when-let* ((parent (alist-get 'parentThreadId thread)))
+                  (list "--parent-thread" parent
+                        "--parent-notifications" (or (alist-get 'parentNotifications thread) "auto")))
+                (unless (bb-agent-compose--get :model)
+                  (when-let* ((model (alist-get 'model execution))) (list "--model" model)))
+                (unless (bb-agent-compose--get :reasoning)
+                  (when-let* ((reasoning (alist-get 'reasoningLevel execution))) (list "--reasoning-level" reasoning)))
+                (unless (bb-agent-compose--get :permission)
+                  (when-let* ((permission (alist-get 'permissionMode execution))) (list "--permission-mode" permission)))
+                (bb-agent-compose--execution-args))))
+    (unless (and (alist-get 'projectId thread) (alist-get 'id environment))
+      (user-error "Wait until the thread has loaded, then hand it off"))
+    (bb-agent--action
+     (bb-agent--with-text-file
+      prompt (lambda (file) (apply #'bb-agent--run-json "thread" "spawn" "--prompt-file" file args)))
+     (lambda (output)
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer (bb-agent-compose--sent)))
+       (bb-agent-thread-open (or (alist-get 'id output) (alist-get 'id (alist-get 'thread output))))))))
 
 (defun bb-agent-compose-stop ()
   "Stop the turn that the composer's thread runs."
