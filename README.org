@@ -23,7 +23,7 @@ bb-agent.el needs Emacs 31.1, [[https://github.com/conao3/vow.el][vow]], the =bb
 Install =bb-events= with Nix, or build it from its repository:
 
 #+begin_src shell
-  nix profile install github:conao3/ts-bb-events
+  nix profile add github:conao3/ts-bb-events
 #+end_src
 
 Then install vow and bb-agent.el:
