@@ -952,7 +952,7 @@ OPEN-DEFAULT says whether the group starts open."
          (start (point)))
     (when (bb-agent-timeline--insert-header
            key open-default
-           (if (cl-some #'bb-agent-timeline--failed-p items) 'bb-agent-failed 'bb-agent-work)
+           'bb-agent-work
            (bb-agent-timeline-summary items))
       (dolist (item items)
         (let ((item-start (point)))
