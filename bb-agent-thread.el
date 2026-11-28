@@ -553,16 +553,17 @@
                                                 (bb-agent-timeline--get output 'thread 'id)))))))
 
 (defun bb-agent-thread-edit-last-message ()
-  "Rewrite the last user message and run the thread again from there."
+  "Edit the last user message in the composer.
+Sending it replaces the message and runs the thread again from there."
   (interactive)
-  (let* ((id (bb-agent-thread--id))
-         (last (seq-find (lambda (item) (eq (bb-agent-item-kind item) 'user))
-                         (bb-agent-timeline-items bb-agent-thread--timeline)))
-         (text (read-string "Edit message: " (and last (bb-agent-item-text last)))))
-    (bb-agent--action
-     (bb-agent--with-text-file text (lambda (file)
-                                      (bb-agent--run "thread" "edit-message" id "--message-file" file)))
-     (lambda (_) (message "bb: message edited")))))
+  (let ((id (bb-agent-thread--id))
+        (last (seq-find (lambda (item) (eq (bb-agent-item-kind item) 'user))
+                        (bb-agent-timeline-items bb-agent-thread--timeline))))
+    (unless last
+      (user-error "This thread has no message to edit"))
+    (bb-agent-thread-compose)
+    (with-current-buffer (bb-agent-compose--find id)
+      (bb-agent-compose-edit (bb-agent-item-text last)))))
 
 (defun bb-agent-thread-copy-link ()
   "Copy the GUI's link to the thread."
@@ -645,7 +646,8 @@
   "Show the thread environment's changes for TARGET.
 TARGET is `all' (the branch and uncommitted changes), `uncommitted'
 or `branch_committed', as in the GUI's Diff tab."
-  (interactive (list (intern (completing-read "Changes: " '("all" "uncommitted" "branch_committed")
+  (interactive (list (intern (completing-read (format-prompt "Changes" "all")
+                                              '("all" "uncommitted" "branch_committed")
                                               nil t nil nil "all"))))
   (let* ((environment (bb-agent-thread--environment))
          (title (bb-agent-thread--title))
@@ -663,8 +665,8 @@ or `branch_committed', as in the GUI's Diff tab."
            (let ((inhibit-read-only t))
              (erase-buffer)
              (insert (if (string-empty-p (or diff "")) "No changes.\n" diff))
-             (diff-mode)
              (setq buffer-read-only t)
+             (diff-mode)
              (goto-char (point-min))))
          (pop-to-buffer buffer))))))
 

@@ -92,15 +92,19 @@ as `Type', `Entity', `Id', `Changes' and `Metadata'."
               (lambda (output) (bb-agent--parse-json (string-trim output))))))
 
 (defun bb-agent--error-message (reason)
-  "Return a one-line message for the rejection REASON of a command."
+  "Return a one-line message for the rejection REASON of a command.
+When the command printed an \"Error:\" line, the message is that
+line without its prefix and HTTP status."
   (pcase reason
     (`(vow-process-failed ,command ,_status ,code ,stderr)
-     (format "%s exited with %s: %s"
-             (string-join (seq-take command 3) " ")
-             code
-             (let ((lines (split-string (string-trim (or stderr "")) "\n" t)))
-               (string-trim (or (seq-find (lambda (line) (string-prefix-p "Error:" line)) lines)
-                                (car lines) "")))))
+     (let* ((name (string-join (seq-take command 3) " "))
+            (lines (split-string (string-trim (or stderr "")) "\n" t))
+            (error-line (seq-find (lambda (line) (string-prefix-p "Error:" line)) lines)))
+       (if error-line
+           (format "%s: %s" name
+                   (replace-regexp-in-string "\\`Error: *\\(?:HTTP [0-9]+: *\\)?" ""
+                                             (string-trim error-line)))
+         (format "%s exited with %s: %s" name code (string-trim (or (car lines) ""))))))
     (`(,symbol . ,data) (error-message-string (cons symbol data)))
     (_ (format "%S" reason))))
 

@@ -96,12 +96,13 @@ This needs `markdown-mode'."
 
 (cl-defstruct (bb-agent-item (:constructor bb-agent-item--create))
   "One row of the timeline."
-  id kind data text output status started-at completed-at turn seq)
+  id kind data text output status started-at completed-at turn seq created-seq)
 
 (cl-defstruct (bb-agent-timeline (:constructor bb-agent-timeline--create))
   "The timeline of one thread."
   (items nil) (index (make-hash-table :test #'equal)) (last-seq 0)
-  title (turn-starts (make-hash-table :test #'equal)) (running-turns nil))
+  title (turn-starts (make-hash-table :test #'equal)) (turn-seqs (make-hash-table :test #'equal))
+  (running-turns nil))
 
 (defun bb-agent-timeline-create ()
   "Return an empty timeline."
@@ -119,7 +120,8 @@ This needs `markdown-mode'."
 The item records the sequence number of the event being applied."
   (let ((item (or (gethash id (bb-agent-timeline-index timeline))
                   (let ((item (bb-agent-item--create :id id :kind kind :status "running"
-                                                     :started-at time :turn turn)))
+                                                     :started-at time :turn turn
+                                                     :created-seq bb-agent-timeline--seq)))
                     (puthash id item (bb-agent-timeline-index timeline))
                     (push item (bb-agent-timeline-items timeline))
                     item))))
@@ -166,13 +168,16 @@ applying the same events twice keeps the timeline unchanged."
         (setf (bb-agent-timeline-last-seq timeline) seq))
       (pcase type
         ("client/turn/requested"
-         (let ((item (bb-agent-timeline--item timeline (or (alist-get 'requestId data) seq)
-                                              'user time)))
-           (setf (bb-agent-item-data item) data
-                 (bb-agent-item-text item) (bb-agent-timeline--input-text (alist-get 'input data))
-                 (bb-agent-item-status item) "sent")))
+         (let ((text (bb-agent-timeline--input-text (alist-get 'input data))))
+           (unless (string-empty-p text)
+             (let ((item (bb-agent-timeline--item timeline (or (alist-get 'requestId data) seq)
+                                                  'user time)))
+               (setf (bb-agent-item-data item) data
+                     (bb-agent-item-text item) text
+                     (bb-agent-item-status item) "sent")))))
         ("turn/started"
          (puthash turn time (bb-agent-timeline-turn-starts timeline))
+         (puthash turn seq (bb-agent-timeline-turn-seqs timeline))
          (push turn (bb-agent-timeline-running-turns timeline)))
         ("turn/completed"
          (setf (bb-agent-timeline-running-turns timeline)
@@ -253,9 +258,32 @@ applying the same events twice keeps the timeline unchanged."
          (let ((item (bb-agent-timeline--item timeline (format "context:%s" seq) 'context time)))
            (setf (bb-agent-item-data item) (list (cons 'type type))
                  (bb-agent-item-status item) "completed")))
+        ("system/operation"
+         (let ((cutoff (bb-agent-timeline--get data 'metadata 'cutoffSequence)))
+           (when (and (numberp cutoff) (equal (alist-get 'status data) "completed"))
+             (bb-agent-timeline--cut timeline cutoff))))
         ("thread/name/updated"
          (setf (bb-agent-timeline-title timeline) (alist-get 'threadName data)))))
     timeline))
+
+(defun bb-agent-timeline--cut (timeline cutoff)
+  "Drop the items and turns of TIMELINE that began at sequence CUTOFF or later.
+The server removes these events when a message is edited, so the
+timeline matches what reading the thread again shows."
+  (let ((index (bb-agent-timeline-index timeline))
+        (seqs (bb-agent-timeline-turn-seqs timeline)))
+    (setf (bb-agent-timeline-items timeline)
+          (seq-remove (lambda (item)
+                        (let ((created (bb-agent-item-created-seq item)))
+                          (when (and (numberp created) (>= created cutoff))
+                            (remhash (bb-agent-item-id item) index)
+                            t)))
+                      (bb-agent-timeline-items timeline)))
+    (setf (bb-agent-timeline-running-turns timeline)
+          (seq-remove (lambda (turn)
+                        (let ((start (gethash turn seqs)))
+                          (and (numberp start) (>= start cutoff))))
+                      (bb-agent-timeline-running-turns timeline)))))
 
 (defun bb-agent-timeline-running-p (timeline)
   "Return non-nil when a turn of TIMELINE is in progress."

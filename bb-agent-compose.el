@@ -100,7 +100,10 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
      (string-join
       (delq nil
             (list
-             (propertize (if new "New thread" "Message") 'face 'bold)
+             (propertize (cond (new "New thread")
+                               ((bb-agent-compose--get :edit) "Edit message")
+                               (t "Message"))
+                         'face 'bold)
              (when new
                (format "project: %s" (if (bb-agent-compose--get :project)
                                          (bb-agent--name-of (bb-agent-compose--get :project) (bb-agent--projects))
@@ -129,7 +132,10 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
              (when (bb-agent-compose--get :files) (format "%d attached" (length (bb-agent-compose--get :files))))
              (when (bb-agent-compose--get :send-at) (format "send at %s" (bb-agent-compose--get :send-at)))
              (substitute-command-keys
-              (if new "\\[bb-agent-compose-send] start" "\\[bb-agent-compose-send] send"))))
+              (cond (new "\\[bb-agent-compose-send] start")
+                    ((bb-agent-compose--get :edit)
+                     "\\[bb-agent-compose-send] run again from here  \\[bb-agent-compose-cancel-edit] cancel")
+                    (t "\\[bb-agent-compose-send] send")))))
       "  ·  "))))
 
 
@@ -225,7 +231,8 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
   "Choose the machine of the new thread."
   (interactive)
   (let ((names (mapcar (lambda (machine) (alist-get 'name machine)) (bb-agent--machines))))
-    (bb-agent-compose--set :machine (completing-read "Machine: " names nil t nil nil
+    (bb-agent-compose--set :machine (completing-read (format-prompt "Machine" (bb-agent-compose--get :machine))
+                                                     names nil t nil nil
                                                      (bb-agent-compose--get :machine)))))
 
 (defun bb-agent-compose-choose-environment ()
@@ -305,7 +312,8 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
     (erase-buffer))
   (bb-agent-compose--set :files nil)
   (bb-agent-compose--set :send-at nil)
-  (bb-agent-compose--set :plan nil))
+  (bb-agent-compose--set :plan nil)
+  (bb-agent-compose--set :edit nil))
 
 (defun bb-agent-compose-send (steer)
   "Send the message.
@@ -318,8 +326,20 @@ the thread."
         (buffer (current-buffer)))
     (when (string-empty-p text)
       (user-error "Write a message first"))
-    (if (null bb-agent-compose-thread-id)
-        (bb-agent-compose--spawn text)
+    (cond
+     ((null bb-agent-compose-thread-id)
+      (bb-agent-compose--spawn text))
+     ((bb-agent-compose--get :edit)
+      (let ((id bb-agent-compose-thread-id))
+        (message "bb: editing the message...")
+        (bb-agent--action
+         (bb-agent--with-text-file
+          text (lambda (file) (bb-agent--run "thread" "edit-message" id "--message-file" file)))
+         (lambda (_)
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer (bb-agent-compose--sent)))
+           (message "bb: message edited")))))
+     (t
       (let* ((id bb-agent-compose-thread-id)
              (running (bb-agent-thread-running-p id))
              (mode (cond ((not running) "auto")
@@ -335,7 +355,26 @@ the thread."
              (with-current-buffer buffer (bb-agent-compose--sent)))
            (message "bb: %s" (pcase (alist-get 'delivery output)
                                ("queued" "queued as the next turn")
-                               (_ (if (equal mode "steer") "steered the running turn" "sent"))))))))))
+                               (_ (if (equal mode "steer") "steered the running turn" "sent")))))))))))
+
+(defun bb-agent-compose-edit (text)
+  "Put TEXT, the thread's last message, in the composer to edit it.
+Sending the composer then replaces that message and runs the thread
+again from there."
+  (bb-agent-compose--set :edit t)
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (insert text))
+  (goto-char (point-max))
+  (force-mode-line-update))
+
+(defun bb-agent-compose-cancel-edit ()
+  "Stop editing the last message and empty the composer."
+  (interactive)
+  (unless (bb-agent-compose--get :edit)
+    (user-error "Not editing a message"))
+  (bb-agent-compose--sent)
+  (force-mode-line-update))
 
 (defun bb-agent-compose--spawn (text)
   "Start a new thread with the prompt TEXT from the composer's choices."
@@ -429,7 +468,8 @@ the thread."
   "C-c C-e" #'bb-agent-compose-choose-environment
   "C-c C-b" #'bb-agent-compose-choose-branch
   "C-c C-k" #'bb-agent-compose-clear-attachments
-  "C-c C-z" #'bb-agent-compose-back)
+  "C-c C-z" #'bb-agent-compose-back
+  "C-c C-g" #'bb-agent-compose-cancel-edit)
 
 (define-derived-mode bb-agent-compose-mode text-mode "bb compose"
   "Major mode of the bb composer.

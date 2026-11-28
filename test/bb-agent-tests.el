@@ -171,6 +171,33 @@
                                '((requestId . "creq_1") (initiator . "user")
                                  (input . (((type . "text") (text . "/plan Make a plan"))))))))
 
+(defun bb-agent-tests--message (seq id text)
+  "Return the event SEQ of the user message ID with TEXT."
+  (bb-agent-tests--event seq "client/turn/requested"
+                         `((requestId . ,id) (initiator . "user")
+                           (input . (((type . "text") (text . ,text)))))))
+
+(defun bb-agent-tests--edited ()
+  "Return the events of a thread whose second message was edited."
+  (list (bb-agent-tests--message 1 "creq_1" "First")
+        (bb-agent-tests--message 5 "creq_2" "Second")
+        (bb-agent-tests--event 9 "system/operation"
+                               '((operation . "edit_message") (status . "completed")
+                                 (metadata . ((cutoffSequence . 5)))))
+        (bb-agent-tests--message 10 "creq_3" "Second, edited")))
+
+(cort-deftest bb-agent/timeline-edited-message
+  '((:equal (bb-agent-tests--render (bb-agent-tests--edited))
+            (bb-agent-tests--render (list (bb-agent-tests--message 1 "creq_1" "First")
+                                          (bb-agent-tests--message 10 "creq_3" "Second, edited"))))
+    (:equal (string-match-p "Second\n" (bb-agent-tests--render (bb-agent-tests--edited)))
+            nil)
+    (:equal (bb-agent-tests--render (list (bb-agent-tests--message 1 "creq_1" "First")
+                                          (bb-agent-tests--event 2 "client/turn/requested"
+                                                                 '((requestId . "creq_2") (source . "spawn")
+                                                                   (input . ())))))
+            (bb-agent-tests--render (list (bb-agent-tests--message 1 "creq_1" "First"))))))
+
 (cort-deftest bb-agent/timeline-answered-question-and-plan
   '((:equal (bb-agent-tests--render (bb-agent-tests--answered-question))
             "  Answered Which color? — Blue\n")
@@ -184,7 +211,11 @@
   '((:equal (bb-agent--error-message
              '(vow-process-failed ("bb" "thread" "spawn" "--json") exit 1
                                   "Error: required option --project\nList project IDs.\nUsage: bb thread spawn"))
-            "bb thread spawn exited with 1: Error: required option --project")
+            "bb thread spawn: required option --project")
+    (:equal (bb-agent--error-message
+             '(vow-process-failed ("bb" "thread" "retry" "thr_1") exit 1
+                                  "Error: HTTP 409: Thread thr_1 has no failed turn to retry: it is idle.\n"))
+            "bb thread retry: Thread thr_1 has no failed turn to retry: it is idle.")
     (:equal (bb-agent--error-message '(vow-process-failed ("bb" "thread" "stop") exit 1 "timed out\n"))
             "bb thread stop exited with 1: timed out")))
 
