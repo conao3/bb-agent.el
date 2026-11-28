@@ -139,7 +139,8 @@ The item records the sequence number of the event being applied."
   "Return the text of the turn INPUT list."
   (string-join
    (delq nil (mapcar (lambda (part)
-                       (pcase (alist-get 'type part)
+                       (pcase (and (not (equal (alist-get 'visibility part) "agent-only"))
+                                   (alist-get 'type part))
                          ("text" (alist-get 'text part))
                          ("localImage" (format "[image: %s]" (file-name-nondirectory (alist-get 'path part))))
                          ("localFile" (format "[file: %s]" (file-name-nondirectory (alist-get 'path part))))
@@ -313,7 +314,7 @@ timeline matches what reading the thread again shows."
 (defconst bb-agent-timeline--work-kinds
   '(reasoning commandExecution fileRead fileChange toolCall webSearch webFetch
               search delegation backgroundTask imageView imageGeneration
-              contextCompaction warning planSteps)
+              contextCompaction planSteps)
   "Item kinds that are work between messages.")
 
 (defun bb-agent-timeline--settled-approval-p (item)
@@ -467,6 +468,21 @@ appear; thoughts and answers are not counted."
                                     ", ")
                      "Worked")))
         (concat text (if (> errors 0) (format "  %s" (bb-agent-timeline--plural errors "error")) ""))))))
+
+(defconst bb-agent-timeline--active-verbs
+  '(("Explored" . "Exploring") ("Ran" . "Running") ("Edited" . "Editing") ("Created" . "Creating")
+    ("Deleted" . "Deleting") ("Renamed" . "Renaming") ("Researched" . "Researching")
+    ("Viewed" . "Viewing") ("Generated" . "Generating") ("Worked" . "Working"))
+  "The GUI's verbs for work in progress, by the verbs of finished work.")
+
+(defun bb-agent-timeline--active-summary (summary)
+  "Return SUMMARY of finished work in the words of work in progress."
+  (let ((case-fold-search nil))
+    (setq summary (replace-regexp-in-string "Updated plan [0-9]+ times?" "Updating plan" summary t t))
+    (dolist (verb bb-agent-timeline--active-verbs summary)
+      (setq summary (replace-regexp-in-string (concat "\\b" (car verb) "\\b") (cdr verb) summary t t))
+      (setq summary (replace-regexp-in-string (concat "\\b" (downcase (car verb)) "\\b")
+                                              (downcase (cdr verb)) summary t t)))))
 
 (defun bb-agent-timeline--capitalize-first (string)
   "Return STRING with its first character in upper case."
@@ -786,8 +802,10 @@ ANCHOR names the item that the line belongs to."
 
 (defun bb-agent-timeline--resolution-text (interaction)
   "Return how INTERACTION was resolved."
-  (let ((resolution (alist-get 'resolution interaction)))
+  (let ((resolution (alist-get 'resolution interaction))
+        (plan (equal (bb-agent-timeline--get interaction 'payload 'subject 'kind) "plan")))
     (pcase (alist-get 'decision resolution)
+      ((and "deny" (guard plan)) "kept planning")
       ("allow_once" "approved")
       ("allow_for_session" "approved for this session")
       ("deny" "denied")
@@ -896,6 +914,27 @@ ANCHOR names the item that the line belongs to."
     (put-text-property start (point) 'bb-agent-anchor key)
     (put-text-property start (point) 'bb-agent-item key)))
 
+(defconst bb-agent-timeline--error-titles
+  '(("active-turn-not-steerable" . "Turn is not steerable")
+    ("bad-request" . "Provider rejected request")
+    ("billing" . "Provider billing issue")
+    ("budget-exceeded" . "Provider budget exceeded")
+    ("connection-failed" . "Provider connection failed")
+    ("context-window-exceeded" . "Context window exceeded")
+    ("internal" . "Provider internal error")
+    ("max-output-tokens" . "Provider output token limit reached")
+    ("max-turns" . "Maximum turns reached")
+    ("overloaded" . "Provider overloaded")
+    ("policy" . "Provider policy blocked request")
+    ("rate-limit" . "Provider rate limit reached")
+    ("sandbox" . "Provider sandbox error")
+    ("stream-disconnected" . "Provider stream disconnected")
+    ("structured-output-retries" . "Structured output retries exhausted")
+    ("thread-rollback-failed" . "Thread rollback failed")
+    ("too-many-failed-attempts" . "Provider failed after too many attempts")
+    ("unauthorized" . "Provider authorization failed"))
+  "The GUI's titles of provider errors by category.")
+
 (defun bb-agent-timeline--operation-title (data)
   "Return the GUI's title of the thread operation DATA."
   (let ((operation (or (alist-get 'operation data) ""))
@@ -912,9 +951,28 @@ ANCHOR names the item that the line belongs to."
          (start (point)))
     (pcase (bb-agent-item-kind item)
       ('error
-       (insert "\n  " (propertize (format "Error: %s" (or (alist-get 'message data) "")) 'face 'bb-agent-failed) "\n")
-       (when-let* ((detail (alist-get 'detail data)))
-         (bb-agent-timeline--insert-body detail 'bb-agent-failed)))
+       (let* ((category (bb-agent-timeline--get data 'errorInfo 'category))
+              (title (or (cdr (assoc category bb-agent-timeline--error-titles))
+                         (alist-get 'message data) "Error")))
+         (insert "\n  " (propertize title 'face 'bb-agent-work) "  "
+                 (propertize "error" 'face 'bb-agent-failed) "\n")
+         (when-let* ((detail (alist-get 'detail data)))
+           (bb-agent-timeline--insert-body detail 'default))))
+      ('warning
+       (let* ((category (alist-get 'category data))
+              (summary (string-trim (or (alist-get 'summary data) "")))
+              (title (pcase category
+                       ("deprecation" "Deprecation notice")
+                       ("config" "Configuration warning")
+                       (_ (if (string-empty-p summary) "Warning" summary))))
+              (detail (string-join (delq nil (list (and (member category '("deprecation" "config"))
+                                                        (not (string-empty-p summary))
+                                                        summary)
+                                                   (alist-get 'details data)))
+                                   "\n")))
+         (insert "\n  " (propertize title 'face 'bb-agent-work) "\n")
+         (unless (string-empty-p detail)
+           (bb-agent-timeline--insert-body detail 'shadow))))
       ('interrupted
        (insert "  " (propertize (format "Interrupted (%s)" (or (alist-get 'reason data) "")) 'face 'bb-agent-failed) "\n"))
       ('operation
@@ -930,18 +988,7 @@ ANCHOR names the item that the line belongs to."
                                     "Compacted context" "Context cleared")
                                 'face 'bb-agent-work)
                "\n"))
-      ('turn
-       (let ((status (bb-agent-item-status item)))
-         (unless (save-excursion (forward-line -1) (looking-at-p "^$"))
-           (insert "\n"))
-         (insert (propertize (format "  — %s %s —"
-                                     (pcase status
-                                       ("completed" "Worked for")
-                                       ("interrupted" "Stopped after")
-                                       (_ "Failed after"))
-                                     (bb-agent-timeline--format-duration (bb-agent-timeline--duration item)))
-                             'face (if (equal status "completed") 'bb-agent-turn 'bb-agent-failed))
-                 "\n"))))
+      ('turn nil))
     (put-text-property start (point) 'bb-agent-anchor (bb-agent-item-id item))
     (put-text-property start (point) 'bb-agent-item (bb-agent-item-id item))))
 
@@ -952,8 +999,10 @@ OPEN-DEFAULT says whether the group starts open."
          (start (point)))
     (when (bb-agent-timeline--insert-header
            key open-default
-           'bb-agent-work
-           (bb-agent-timeline-summary items))
+           (if (cl-some #'bb-agent-timeline--running-p items) 'bb-agent-running 'bb-agent-work)
+           (if (cl-some #'bb-agent-timeline--running-p items)
+               (bb-agent-timeline--active-summary (bb-agent-timeline-summary items))
+             (bb-agent-timeline-summary items)))
       (dolist (item items)
         (let ((item-start (point)))
           (insert "  ")
@@ -961,24 +1010,58 @@ OPEN-DEFAULT says whether the group starts open."
           (put-text-property item-start (point) 'bb-agent-anchor (bb-agent-item-id item)))))
     (put-text-property start (+ start 2) 'bb-agent-anchor key)))
 
+(defun bb-agent-timeline--boundary-p (item)
+  "Return non-nil when ITEM ends a step of work, as a message does in the GUI."
+  (memq (bb-agent-item-kind item) '(agentMessage user)))
+
+(defun bb-agent-timeline--close-step (run)
+  "Return the segments of the work RUN that a message ends, as the GUI draws it.
+Thoughts alone stay separate rows; one item stays single; more fold
+under one summary."
+  (cond ((null run) nil)
+        ((cl-every (lambda (item) (eq (bb-agent-item-kind item) 'reasoning)) run)
+         (mapcar (lambda (item) (cons 'single item)) run))
+        ((null (cdr run)) (list (cons 'work run)))
+        (t (list (cons 'work run)))))
+
+(defun bb-agent-timeline--bundles (run live)
+  "Return the segments of the work RUN that no message ends, as the GUI draws it.
+Work of one kind in a row folds together; thoughts join the work before
+them.  With LIVE, the folds stay open."
+  (let ((groups nil) (leading nil))
+    (dolist (item run)
+      (if (eq (bb-agent-item-kind item) 'reasoning)
+          (if groups
+              (setcdr (car groups) (append (cdr (car groups)) (list item)))
+            (setq leading (append leading (list item))))
+        (let ((concept (or (bb-agent-timeline--category item) (bb-agent-item-kind item))))
+          (if (and groups (eq (car (car groups)) concept))
+              (setcdr (car groups) (append (cdr (car groups)) (list item)))
+            (push (cons concept (append leading (list item))) groups)
+            (setq leading nil)))))
+    (append (mapcar (lambda (item) (cons 'single item)) leading)
+            (mapcar (lambda (group) (cons (if live 'live 'work) (cdr group)))
+                    (nreverse groups)))))
+
 (defun bb-agent-timeline--segments (items running)
-  "Split ITEMS into drawing segments.
-Each segment is (work . ITEMS) for a run of work, or (single . ITEM).
-The last run of work stays open while RUNNING."
+  "Split ITEMS into drawing segments, as the GUI groups its rows.
+Each segment is (single . ITEM), (work . ITEMS) for folded work, or
+\(live . ITEMS) for the work of the turn in progress when RUNNING."
   (let ((segments nil) (run nil))
-    (cl-flet ((flush ()
-                (when run
-                  (push (cons 'work (nreverse run)) segments)
-                  (setq run nil))))
-      (dolist (item items)
-        (cond ((bb-agent-timeline--hidden-p item))
-              ((bb-agent-timeline--work-p item) (push item run))
-              (t (flush) (push (cons 'single item) segments))))
-      (flush))
-    (let ((result (nreverse segments)))
-      (if (and running result (eq (car (car (last result))) 'work))
-          (append (butlast result) (list (cons 'live (cdr (car (last result))))))
-        result))))
+    (dolist (item items)
+      (cond ((bb-agent-timeline--hidden-p item))
+            ((bb-agent-timeline--work-p item) (push item run))
+            (t (setq segments (append (reverse (if (bb-agent-timeline--boundary-p item)
+                                                   (bb-agent-timeline--close-step (nreverse run))
+                                                 (bb-agent-timeline--bundles (nreverse run) nil)))
+                                      segments))
+               (setq run nil)
+               (push (cons 'single item) segments))))
+    (setq segments (append (reverse (if running
+                                        (bb-agent-timeline--bundles (nreverse run) t)
+                                      (bb-agent-timeline--close-step (nreverse run))))
+                           segments))
+    (nreverse segments)))
 
 (defvar-local bb-agent-timeline-unread-cutoff nil
   "Epoch milliseconds the user last read the thread at, when news came after it.
@@ -1031,15 +1114,81 @@ are errors.  RUNNING says whether the last turn still runs."
                             'bb-agent-anchor 'unread)
           "\n"))
 
-(defun bb-agent-timeline-insert (timeline &optional now)
-  "Insert TIMELINE into the current buffer at point, drawing it at NOW.
-NOW is the current time in epoch milliseconds, for the elapsed time of
-the work in progress."
-  (let* ((now (or now (* 1000 (float-time))))
-         (running (bb-agent-timeline-running-p timeline))
-         (segments (bb-agent-timeline--segments (bb-agent-timeline-item-list timeline) running))
-         (unread (bb-agent-timeline--unread-index segments bb-agent-timeline-unread-cutoff running))
-         (index 0))
+(defvar-local bb-agent-timeline-completed-turns 'flat
+  "How the timeline draws a finished turn, as the GUI's provider setting.
+`flat' keeps every row; `collapse' folds the turn's work into one
+Worked for row and keeps its final answer visible.")
+
+(defun bb-agent-timeline--turn-fold (turn group start completed)
+  "Return the item that folds the GROUP of TURN's items, from START to COMPLETED."
+  (bb-agent-item--create :id (format "turnfold:%s:%s" turn (bb-agent-item-id (car group)))
+                         :kind 'turnfold :status "completed" :turn turn
+                         :started-at start :completed-at completed
+                         :data (list (cons 'items group))))
+
+(defun bb-agent-timeline--collapse (items timeline)
+  "Return ITEMS with the work of TIMELINE's finished turns folded, as the GUI does.
+The last reply or error of a turn stays visible, with what follows it,
+and so does a reply that another reply follows; the work between them
+folds into one Worked for row."
+  (let ((folds (make-hash-table :test #'eq)) (members (make-hash-table :test #'eq)))
+    (dolist (turn-item (seq-filter (lambda (item) (and (eq (bb-agent-item-kind item) 'turn)
+                                                        (bb-agent-item-completed-at item)))
+                                   items))
+      (let* ((turn (bb-agent-item-turn turn-item))
+             (turn-items (seq-filter (lambda (item)
+                                       (and (equal (bb-agent-item-turn item) turn)
+                                            (not (memq (bb-agent-item-kind item) '(turn user provisioning)))
+                                            (not (bb-agent-timeline--hidden-p item))))
+                                     items))
+             (terminal (car (last (seq-filter (lambda (item) (memq (bb-agent-item-kind item) '(agentMessage error)))
+                                              turn-items))))
+             (summary (if terminal (seq-take-while (lambda (item) (not (eq item terminal))) turn-items) turn-items))
+             (groups nil) (group nil))
+        (cl-loop for (item next) on summary
+                 for following = (or next terminal)
+                 do (if (and (eq (bb-agent-item-kind item) 'agentMessage)
+                             following
+                             (eq (bb-agent-item-kind following) 'agentMessage))
+                        (progn (when group (push (nreverse group) groups)) (setq group nil))
+                      (push item group)))
+        (when group (push (nreverse group) groups))
+        (setq groups (nreverse groups))
+        (dolist (group groups)
+          (let ((fold (if (cdr groups)
+                          (bb-agent-timeline--turn-fold
+                           turn group (bb-agent-item-started-at (car group))
+                           (apply #'max (mapcar (lambda (item) (or (bb-agent-item-completed-at item)
+                                                                   (bb-agent-item-started-at item) 0))
+                                                group)))
+                        (bb-agent-timeline--turn-fold
+                         turn group (gethash turn (bb-agent-timeline-turn-starts timeline))
+                         (bb-agent-item-completed-at turn-item)))))
+            (puthash (car group) fold folds)
+            (dolist (item group) (puthash item t members))))))
+    (let ((result nil))
+      (dolist (item items (nreverse result))
+        (cond ((gethash item folds) (push (gethash item folds) result))
+              ((gethash item members))
+              (t (push item result)))))))
+
+(defun bb-agent-timeline--insert-turn-fold (item now)
+  "Insert the turn fold ITEM at NOW: a Worked for row over the turn's work."
+  (let ((key (bb-agent-item-id item))
+        (start (point)))
+    (when (bb-agent-timeline--insert-header
+           key nil 'bb-agent-work
+           (format "Worked for %s" (bb-agent-timeline--format-duration (bb-agent-timeline--duration item))))
+      (let ((body (point)))
+        (bb-agent-timeline--insert-segments
+         (bb-agent-timeline--segments (alist-get 'items (bb-agent-item-data item)) nil)
+         now nil)
+        (indent-rigidly body (point) 2)))
+    (put-text-property start (+ start 2) 'bb-agent-anchor key)))
+
+(defun bb-agent-timeline--insert-segments (segments now unread)
+  "Insert SEGMENTS at NOW, with the NEW line before the segment at index UNREAD."
+  (let ((index 0))
     (dolist (segment segments)
       (when (eql index unread)
         (bb-agent-timeline--insert-unread))
@@ -1047,13 +1196,15 @@ the work in progress."
       (pcase (car segment)
         ('single
          (let ((item (cdr segment)))
-           (pcase (bb-agent-item-kind item)
+           (pcase (if (bb-agent-timeline--work-p item) 'work (bb-agent-item-kind item))
+             ('work (bb-agent-timeline--insert-work item now))
              ('user (if (equal (alist-get 'initiator (bb-agent-item-data item)) "system")
                         (bb-agent-timeline--insert-system-message item)
                       (bb-agent-timeline--insert-user item)))
              ('agentMessage (bb-agent-timeline--insert-message item))
              ('interaction (bb-agent-timeline--insert-interaction item))
              ('provisioning (bb-agent-timeline--insert-provisioning item))
+             ('turnfold (bb-agent-timeline--insert-turn-fold item now))
              (_ (bb-agent-timeline--insert-line item)))))
         ('work
          (let ((items (cdr segment)))
@@ -1061,8 +1212,24 @@ the work in progress."
                (bb-agent-timeline--insert-group items now nil)
              (bb-agent-timeline--insert-work (car items) now))))
         ('live
-         (dolist (item (cdr segment))
-           (bb-agent-timeline--insert-work item now)))))
+         (let ((items (cdr segment)))
+           (if (cdr items)
+               (bb-agent-timeline--insert-group items now t)
+             (bb-agent-timeline--insert-work (car items) now))))))))
+
+(defun bb-agent-timeline-insert (timeline &optional now)
+  "Insert TIMELINE into the current buffer at point, drawing it at NOW.
+NOW is the current time in epoch milliseconds, for the elapsed time of
+the work in progress."
+  (let* ((now (or now (* 1000 (float-time))))
+         (running (bb-agent-timeline-running-p timeline))
+         (items (bb-agent-timeline-item-list timeline))
+         (items (if (eq bb-agent-timeline-completed-turns 'collapse)
+                    (bb-agent-timeline--collapse items timeline)
+                  items))
+         (segments (bb-agent-timeline--segments items running)))
+    (bb-agent-timeline--insert-segments
+     segments now (bb-agent-timeline--unread-index segments bb-agent-timeline-unread-cutoff running))
     (when running
       (insert "\n" (propertize "  Working…" 'face 'bb-agent-running 'bb-agent-anchor 'working) "\n"))))
 

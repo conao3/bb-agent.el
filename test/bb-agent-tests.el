@@ -118,7 +118,7 @@
 
 (cort-deftest bb-agent/timeline-summary-folds-finished-work
   '((:equal (bb-agent-tests--render (bb-agent-tests--events))
-            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Ran 1 command, edited 1 file  1 error\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Ran 1 command, edited 1 file  1 error\n\nFixed the Makefile.\n")))
 
 (defun bb-agent-tests--work-item (kind &rest data)
   "Return a finished work item of KIND with the alist DATA."
@@ -138,7 +138,7 @@
 
 (cort-deftest bb-agent/timeline-group-opens-to-items
   '((:equal (bb-agent-tests--render (bb-agent-tests--events) '("group:i1" "i2"))
-            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▾ Ran 1 command, edited 1 file  1 error\n  ▸ Thought 3s\n  ▾ Ran make test  2s  exit 2  ✗\n    $ make test\n    FAIL\n    exit code 2\n  ▸ Edited /work/Makefile +1 −1\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▾ Ran 1 command, edited 1 file  1 error\n  ▸ Thought 3s\n  ▾ Ran make test  2s  exit 2  ✗\n    $ make test\n    FAIL\n    exit code 2\n  ▸ Edited /work/Makefile +1 −1\n\nFixed the Makefile.\n")))
 
 (cort-deftest bb-agent/timeline-one-at-a-time-equals-batch
   '((:equal (bb-agent-tests--render-each (bb-agent-tests--events))
@@ -148,7 +148,7 @@
 
 (cort-deftest bb-agent/timeline-live-work-stays-open
   '((:equal (bb-agent-tests--render (seq-take (bb-agent-tests--events) 9))
-            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Thought 3s\n▾ Running make test  0s\n    $ make test\n    FAIL\n\n  Working…\n")))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▾ Running 1 command\n  ▸ Thought 3s\n  ▾ Running make test  0s\n    $ make test\n    FAIL\n\n  Working…\n")))
 
 (cort-deftest bb-agent/timeline-pending-approval-card
   '((:equal (bb-agent-tests--render (list (bb-agent-tests--approval-event 20 "pending")))
@@ -480,7 +480,7 @@
 (cort-deftest bb-agent/timeline-unread-line
   '((:equal (let ((bb-agent-timeline-unread-cutoff 2500))
               (bb-agent-tests--render (bb-agent-tests--events)))
-            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Ran 1 command, edited 1 file  1 error\n\n  NEW ────────────────────────────────────────\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Ran 1 command, edited 1 file  1 error\n\n  NEW ────────────────────────────────────────\n\nFixed the Makefile.\n")
     (:equal (let ((bb-agent-timeline-unread-cutoff nil))
               (bb-agent-tests--render (bb-agent-tests--events)))
             (bb-agent-tests--render (bb-agent-tests--events)))))
@@ -588,6 +588,53 @@
                   (push (get-text-property (point) 'bb-agent-thread) seen))
                 (nreverse seen)))
             '("d" "c" "b" "a" "a" "b" "c" "d" "d"))))
+
+(defun bb-agent-tests--thought (seq id &optional turn)
+  "Return the events SEQ and SEQ+1 of a finished thought ID in TURN."
+  (list (bb-agent-tests--event seq "item/started" `((item . ((type . "reasoning") (id . ,id)))) turn)
+        (bb-agent-tests--event (1+ seq) "item/completed"
+                               `((item . ((type . "reasoning") (id . ,id) (summary . ()) (content . ("Hmm"))))) turn)))
+
+(defun bb-agent-tests--reply (seq id text &optional turn)
+  "Return the event SEQ of a finished reply ID with TEXT in TURN."
+  (bb-agent-tests--event seq "item/completed" `((item . ((type . "agentMessage") (id . ,id) (text . ,text)))) turn))
+
+(cort-deftest bb-agent/timeline-gui-grouping
+  '((:equal (bb-agent-tests--render
+             (append (bb-agent-tests--thought 1 "r1") (bb-agent-tests--thought 3 "r2")
+                     (list (bb-agent-tests--reply 5 "m1" "Done"))))
+            "▸ Thought 1s\n▸ Thought 1s\n\nDone\n")
+    (:equal (bb-agent-tests--render
+             (list (bb-agent-tests--event 1 "provider/error"
+                                          '((message . "Provider error") (detail . "No such model")
+                                            (errorInfo . ((category . "bad-request")))))))
+            "\n  Provider rejected request  error\n    No such model\n")
+    (:equal (bb-agent-tests--render
+             (list (bb-agent-tests--event 1 "provider/warning"
+                                          '((category . "config") (summary . "Ignoring 3 settings")))))
+            "\n  Configuration warning\n    Ignoring 3 settings\n")
+    (:equal (bb-agent-tests--render
+             (list (bb-agent-tests--event 1 "client/turn/requested"
+                                          '((requestId . "creq_r") (initiator . "system")
+                                            (input . (((type . "text") (text . "Please continue.")
+                                                       (visibility . "agent-only"))))))))
+            "")
+    (:equal (bb-agent-timeline--resolution-text
+             '((payload . ((subject . ((kind . "plan"))))) (resolution . ((decision . "deny")))))
+            "kept planning")))
+
+(cort-deftest bb-agent/timeline-collapsed-turn
+  '((:equal (let ((bb-agent-timeline-completed-turns 'collapse))
+              (bb-agent-tests--render (bb-agent-tests--events)))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Worked for 13s\n\nFixed the Makefile.\n")
+    (:equal (let ((bb-agent-timeline-completed-turns 'collapse))
+              (bb-agent-tests--render
+               (append (list (bb-agent-tests--event 1 "turn/started" nil "t1"))
+                       (bb-agent-tests--thought 2 "r1" "t1")
+                       (list (bb-agent-tests--reply 4 "m1" "First" "t1")
+                             (bb-agent-tests--reply 5 "m2" "Second" "t1")
+                             (bb-agent-tests--event 9 "turn/completed" '((status . "completed")) "t1")))))
+            "▸ Worked for 8s\n\nFirst\n\nSecond\n")))
 
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer

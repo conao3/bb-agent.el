@@ -615,6 +615,16 @@ pull request menu."
          (meta (vow-await (bb-agent--run-json "thread" "show" id))))
     (setq bb-agent-thread--meta meta)
     (bb-agent-thread--note-attention (alist-get 'thread meta))
+    (let* ((key '("settings" "completed-turns"))
+           (settings (or (gethash key bb-agent--cache)
+                         (puthash key (condition-case nil
+                                          (vow-await (bb-agent--run-json "settings" "completed-turns"))
+                                        (error nil))
+                                  bb-agent--cache)))
+           (provider (bb-agent-timeline--get meta 'thread 'providerId))
+           (entry (seq-find (lambda (entry) (equal (alist-get 'providerId entry) provider)) settings)))
+      (setq bb-agent-timeline-completed-turns
+            (if (equal (alist-get 'completedTurnDisplay entry) "collapse") 'collapse 'flat)))
     (rename-buffer (bb-agent-thread--buffer-name (bb-agent-thread--title) id) t)
     (when-let* ((compose (bb-agent-compose--find id)))
       (with-current-buffer compose
@@ -746,11 +756,14 @@ As in the GUI, news while the thread is shown is marked read."
       ((equal decision "deny") (bb-agent--run "thread" "interactions" "deny" interaction-id id))
       (t (bb-agent--run-events "interactions" "resolve-interaction" "--thread-id" id
                                "--interaction-id" interaction-id "--decision" decision)))
-     (lambda (_) (message "bb: %s: %s" (pcase decision
-                                         ("allow_once" "allowed once")
-                                         ("allow_for_session" "allowed for this session")
-                                         (_ "denied"))
-                          (car (split-string label "\n")))))))
+     (lambda (_)
+       (if (equal subject-kind "plan")
+           (message "bb: %s" (if (equal decision "deny") "kept planning" "approved the plan"))
+         (message "bb: %s: %s" (pcase decision
+                                 ("allow_once" "allowed once")
+                                 ("allow_for_session" "allowed for this session")
+                                 (_ "denied"))
+                  (car (split-string label "\n"))))))))
 
 (defun bb-agent-thread--read-answer (question)
   "Read the answer to QUESTION and return its arguments for `bb ... answer'."
