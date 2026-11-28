@@ -557,6 +557,19 @@
                                            ((id . "e") (parentThreadId . "gone")))))
             '(("a" . 0) ("b" . 1) ("d" . 2) ("c" . 0) ("e" . 0)))))
 
+(cort-deftest bb-agent/timeline-system-message
+  '((:equal (bb-agent-tests--render
+             (list (bb-agent-tests--event 1 "client/turn/requested"
+                                          '((requestId . "creq_s") (initiator . "system")
+                                            (systemMessageKind . "ownership-assigned")
+                                            (systemMessageSubject . ((kind . "thread") (threadId . "thr_9")
+                                                                     (threadName . "Child task")))
+                                            (input . (((type . "text")
+                                                       (text . "[bb system]\n\n@thread:thr_9 is now a child."))))))))
+            "▸ Child task assigned to you  00:00\n")
+    (:equal (bb-agent-timeline--system-message-title '((systemMessageKind . "unlabeled")))
+            "System Message")))
+
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer
               (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))

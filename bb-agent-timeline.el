@@ -685,6 +685,47 @@ ANCHOR names the item that the line belongs to."
     (put-text-property start (point) 'bb-agent-anchor key)
     (put-text-property start (point) 'bb-agent-item key)))
 
+(defconst bb-agent-timeline--system-message-verbs
+  '(("ownership-assigned" . "assigned to you")
+    ("ownership-removed" . "unassigned")
+    ("child-needs-attention" . "needs attention")
+    ("child-completed" . "finished")
+    ("child-failed" . "failed")
+    ("child-interrupted" . "was interrupted"))
+  "The GUI's words for system messages about another thread.")
+
+(defun bb-agent-timeline--system-message-title (data)
+  "Return the GUI's title of the system message DATA."
+  (let ((kind (alist-get 'systemMessageKind data))
+        (subject (alist-get 'systemMessageSubject data)))
+    (cond
+     ((and (assoc kind bb-agent-timeline--system-message-verbs)
+           (equal (alist-get 'kind subject) "thread"))
+      (format "%s %s" (or (alist-get 'threadName subject) (alist-get 'threadId subject))
+              (cdr (assoc kind bb-agent-timeline--system-message-verbs))))
+     ((and (member kind '("ownership-batch" "child-outcome-batch"))
+           (equal (alist-get 'kind subject) "thread-batch"))
+      (if (equal kind "ownership-batch")
+          (format "Ownership changed for %s threads" (alist-get 'count subject))
+        (format "%s threads updated" (alist-get 'count subject))))
+     ((and (equal kind "environment-directory-updated") (equal (alist-get 'kind subject) "directory"))
+      (format "Continued in %s" (alist-get 'path subject)))
+     (t "System Message"))))
+
+(defun bb-agent-timeline--insert-system-message (item)
+  "Insert the system message ITEM as the GUI's one-line row, its text folded."
+  (let* ((data (bb-agent-item-data item))
+         (key (bb-agent-item-id item))
+         (text (string-trim (replace-regexp-in-string "\\`\\[bb system\\][ \t\n]*" ""
+                                                      (or (bb-agent-item-text item) ""))))
+         (start (point)))
+    (when (bb-agent-timeline--insert-header key nil 'bb-agent-work
+                                            (format "%s  %s" (bb-agent-timeline--system-message-title data)
+                                                    (bb-agent-timeline--time (bb-agent-item-started-at item))))
+      (bb-agent-timeline--insert-body text 'shadow 2))
+    (put-text-property start (point) 'bb-agent-anchor key)
+    (put-text-property start (point) 'bb-agent-item key)))
+
 (defun bb-agent-timeline--insert-user (item)
   "Insert the user message ITEM."
   (let* ((data (bb-agent-item-data item))
@@ -947,25 +988,42 @@ The timeline draws the GUI's NEW line before what came after it.")
   "Return the first item of SEGMENT."
   (if (eq (car segment) 'single) (cdr segment) (cadr segment)))
 
-(defun bb-agent-timeline--unread-index (segments cutoff)
+(defun bb-agent-timeline--unread-index (segments cutoff running)
   "Return the index in SEGMENTS before which the NEW line goes, or nil.
-It is the first reply after CUTOFF, or else the first row after CUTOFF
-that is not the user's own message, as the GUI places it."
+The GUI's rule: among the rows after CUTOFF that the user did not write,
+the first row to resume reading at.  In a settled turn, the work before
+the turn's last reply is skipped; other system rows count only when they
+are errors.  RUNNING says whether the last turn still runs."
   (when cutoff
-    (let ((new-p (lambda (segment)
-                   (let ((item (bb-agent-timeline--segment-start segment)))
-                     (and (numberp (bb-agent-item-started-at item))
-                          (> (bb-agent-item-started-at item) cutoff)
-                          (not (eq (bb-agent-item-kind item) 'user))))))
-          (first nil) (reply nil) (index 0))
-      (dolist (segment segments)
-        (when (funcall new-p segment)
-          (unless first (setq first index))
-          (when (and (not reply) (eq (car segment) 'single)
-                     (memq (bb-agent-item-kind (cdr segment)) '(agentMessage error)))
-            (setq reply index)))
+    (let* ((starts (mapcar #'bb-agent-timeline--segment-start segments))
+           (last-turn (bb-agent-item-turn (car (last starts))))
+           (replies (make-hash-table :test #'equal))
+           (index 0))
+      (dolist (item starts)
+        (when (and (bb-agent-item-turn item)
+                   (not (and running (equal (bb-agent-item-turn item) last-turn)))
+                   (memq (bb-agent-item-kind item) '(agentMessage error)))
+          (puthash (bb-agent-item-turn item) index replies))
         (setq index (1+ index)))
-      (or reply first))))
+      (setq index 0)
+      (catch 'found
+        (dolist (item starts)
+          (let ((kind (bb-agent-item-kind item))
+                (data (bb-agent-item-data item)))
+            (when (and (numberp (bb-agent-item-started-at item))
+                       (> (bb-agent-item-started-at item) cutoff)
+                       (not (and (eq kind 'user) (member (alist-get 'initiator data) '("user" nil))))
+                       (cond
+                        ((memq kind '(operation context interrupted turn provisioning warning)) nil)
+                        ((eq kind 'error) t)
+                        (t (let ((reply (and (bb-agent-item-turn item)
+                                             (gethash (bb-agent-item-turn item) replies))))
+                             (or (null reply) (>= index reply)
+                                 (and (eq kind 'user)
+                                      (not (equal (bb-agent-timeline--get data 'target 'kind) "steer"))))))))
+              (throw 'found index)))
+          (setq index (1+ index)))
+        nil))))
 
 (defun bb-agent-timeline--insert-unread ()
   "Insert the GUI's NEW line, which marks where unread news starts."
@@ -980,7 +1038,7 @@ the work in progress."
   (let* ((now (or now (* 1000 (float-time))))
          (running (bb-agent-timeline-running-p timeline))
          (segments (bb-agent-timeline--segments (bb-agent-timeline-item-list timeline) running))
-         (unread (bb-agent-timeline--unread-index segments bb-agent-timeline-unread-cutoff))
+         (unread (bb-agent-timeline--unread-index segments bb-agent-timeline-unread-cutoff running))
          (index 0))
     (dolist (segment segments)
       (when (eql index unread)
@@ -990,7 +1048,9 @@ the work in progress."
         ('single
          (let ((item (cdr segment)))
            (pcase (bb-agent-item-kind item)
-             ('user (bb-agent-timeline--insert-user item))
+             ('user (if (equal (alist-get 'initiator (bb-agent-item-data item)) "system")
+                        (bb-agent-timeline--insert-system-message item)
+                      (bb-agent-timeline--insert-user item)))
              ('agentMessage (bb-agent-timeline--insert-message item))
              ('interaction (bb-agent-timeline--insert-interaction item))
              ('provisioning (bb-agent-timeline--insert-provisioning item))
