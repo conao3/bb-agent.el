@@ -939,13 +939,53 @@ The last run of work stays open while RUNNING."
           (append (butlast result) (list (cons 'live (cdr (car (last result))))))
         result))))
 
+(defvar-local bb-agent-timeline-unread-cutoff nil
+  "Epoch milliseconds the user last read the thread at, when news came after it.
+The timeline draws the GUI's NEW line before what came after it.")
+
+(defun bb-agent-timeline--segment-start (segment)
+  "Return the first item of SEGMENT."
+  (if (eq (car segment) 'single) (cdr segment) (cadr segment)))
+
+(defun bb-agent-timeline--unread-index (segments cutoff)
+  "Return the index in SEGMENTS before which the NEW line goes, or nil.
+It is the first reply after CUTOFF, or else the first row after CUTOFF
+that is not the user's own message, as the GUI places it."
+  (when cutoff
+    (let ((new-p (lambda (segment)
+                   (let ((item (bb-agent-timeline--segment-start segment)))
+                     (and (numberp (bb-agent-item-started-at item))
+                          (> (bb-agent-item-started-at item) cutoff)
+                          (not (eq (bb-agent-item-kind item) 'user))))))
+          (first nil) (reply nil) (index 0))
+      (dolist (segment segments)
+        (when (funcall new-p segment)
+          (unless first (setq first index))
+          (when (and (not reply) (eq (car segment) 'single)
+                     (memq (bb-agent-item-kind (cdr segment)) '(agentMessage error)))
+            (setq reply index)))
+        (setq index (1+ index)))
+      (or reply first))))
+
+(defun bb-agent-timeline--insert-unread ()
+  "Insert the GUI's NEW line, which marks where unread news starts."
+  (insert "\n" (propertize (concat "  NEW " (make-string 40 ?─)) 'face 'bb-agent-attention
+                            'bb-agent-anchor 'unread)
+          "\n"))
+
 (defun bb-agent-timeline-insert (timeline &optional now)
   "Insert TIMELINE into the current buffer at point, drawing it at NOW.
 NOW is the current time in epoch milliseconds, for the elapsed time of
 the work in progress."
-  (let ((now (or now (* 1000 (float-time))))
-        (running (bb-agent-timeline-running-p timeline)))
-    (dolist (segment (bb-agent-timeline--segments (bb-agent-timeline-item-list timeline) running))
+  (let* ((now (or now (* 1000 (float-time))))
+         (running (bb-agent-timeline-running-p timeline))
+         (segments (bb-agent-timeline--segments (bb-agent-timeline-item-list timeline) running))
+         (unread (bb-agent-timeline--unread-index segments bb-agent-timeline-unread-cutoff))
+         (index 0))
+    (dolist (segment segments)
+      (when (eql index unread)
+        (bb-agent-timeline--insert-unread))
+      (setq index (1+ index))
       (pcase (car segment)
         ('single
          (let ((item (cdr segment)))

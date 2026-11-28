@@ -80,6 +80,9 @@
                 (equal (buffer-local-value 'bb-agent-thread-id buffer) thread-id))
               (buffer-list)))
 
+(defvar-local bb-agent-thread--show-unread nil
+  "Non-nil until the next redraw has scrolled to the NEW line.")
+
 (defun bb-agent-thread-buffer (thread-id)
   "Return the thread buffer of THREAD-ID, or nil."
   (seq-find (lambda (buffer)
@@ -189,7 +192,14 @@ Between items, the item before POSITION is the anchor."
       (bb-agent-thread--insert-background tasks))
     (when (alist-get 'archivedAt (alist-get 'thread bb-agent-thread--meta))
       (insert "\n" (propertize "  This thread is archived.  Press U to unarchive it.\n" 'face 'shadow)))
-    (bb-agent-thread--restore-places places))
+    (bb-agent-thread--restore-places places)
+    (when bb-agent-thread--show-unread
+      (when-let* ((position (bb-agent-thread--find-anchor 'unread)))
+        (setq bb-agent-thread--show-unread nil)
+        (goto-char position)
+        (dolist (window (get-buffer-window-list (current-buffer) nil t))
+          (set-window-point window position)
+          (set-window-start window (save-excursion (goto-char position) (line-beginning-position)) t)))))
   (bb-agent-thread--update-tick))
 
 (defun bb-agent-thread--title-of (meta)
@@ -792,8 +802,21 @@ With OTHER-WINDOW, show it in another window, as the GUI's split."
                         (bb-agent--refresh-now buffer)
                         (bb-agent-thread-redraw))
                       buffer))))
-    (when bb-agent-thread-mark-read
-      (vow-catch (bb-agent--run "thread" "read" thread-id) #'ignore))
+    (vow-catch
+     (vow-then (bb-agent--run-json "thread" "show" thread-id)
+               (lambda (meta)
+                 (let* ((thread (alist-get 'thread meta))
+                        (read (alist-get 'lastReadAt thread))
+                        (attention (alist-get 'latestAttentionAt thread)))
+                   (when (buffer-live-p buffer)
+                     (with-current-buffer buffer
+                       (setq bb-agent-timeline-unread-cutoff
+                             (and (numberp read) (numberp attention) (< read attention) read)
+                             bb-agent-thread--show-unread bb-agent-timeline-unread-cutoff)
+                       (bb-agent-thread--schedule-redraw))))
+                 (when bb-agent-thread-mark-read
+                   (bb-agent--run "thread" "read" thread-id))))
+     #'ignore)
     (if other-window
         (pop-to-buffer buffer)
       (pop-to-buffer-same-window buffer))

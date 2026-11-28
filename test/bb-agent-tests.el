@@ -446,6 +446,14 @@
               (bb-agent-thread--background-tasks))
             nil)))
 
+(cort-deftest bb-agent/timeline-unread-line
+  '((:equal (let ((bb-agent-timeline-unread-cutoff 2500))
+              (bb-agent-tests--render (bb-agent-tests--events)))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Ran 1 command, edited 1 file  1 error\n\n  NEW ────────────────────────────────────────\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")
+    (:equal (let ((bb-agent-timeline-unread-cutoff nil))
+              (bb-agent-tests--render (bb-agent-tests--events)))
+            (bb-agent-tests--render (bb-agent-tests--events)))))
+
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer
               (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))
