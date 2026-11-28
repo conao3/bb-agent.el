@@ -182,13 +182,32 @@
     (put-text-property start (point) 'bb-agent-group heading)
     (not folded)))
 
+(defvar bb-agent-list--refetched nil
+  "Ids for which the project or machine list was already read again.")
+
+(defun bb-agent-list--known (kind threads key fetch)
+  "Return the KIND items that FETCH returns.
+When a thread in THREADS names an id under KEY that the items lack, the
+KIND list is read again once for that id."
+  (let* ((items (ignore-errors (funcall fetch)))
+         (missing (seq-uniq
+                   (seq-filter (lambda (id)
+                                 (and id (not (member id bb-agent-list--refetched))
+                                      (not (seq-find (lambda (item) (equal (alist-get 'id item) id)) items))))
+                               (mapcar (lambda (thread) (alist-get key thread)) threads)))))
+    (if (null missing)
+        items
+      (setq bb-agent-list--refetched (append missing bb-agent-list--refetched))
+      (remhash (list kind "list") bb-agent--cache)
+      (ignore-errors (funcall fetch)))))
+
 (defun bb-agent-list-redraw ()
   "Redraw the thread list, keeping point on the same thread."
   (let* ((thread-at-point (get-text-property (point) 'bb-agent-thread))
          (group-at-point (get-text-property (point) 'bb-agent-group))
          (line (line-number-at-pos))
-         (projects (ignore-errors (bb-agent--projects)))
-         (machines (ignore-errors (bb-agent--machines)))
+         (projects (bb-agent-list--known "project" bb-agent-list--threads 'projectId #'bb-agent--projects))
+         (machines (bb-agent-list--known "machine" bb-agent-list--threads 'environmentHostId #'bb-agent--machines))
          (threads (bb-agent-list--sorted bb-agent-list--threads))
          (pinned (seq-filter (lambda (thread) (alist-get 'pinnedAt thread)) threads))
          (rest (seq-remove (lambda (thread) (alist-get 'pinnedAt thread)) threads))
