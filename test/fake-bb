@@ -33,7 +33,7 @@ case "$1 $2 $3" in
     fi ;;
   "thread context "*)
     echo '{"usage":{"snapshot":{"usedTokens":20000,"contextWindowTokens":200000}}}' ;;
-  "thread read "* | "thread stop "* | "thread archive "*)
+  "thread read "* | "thread stop "* | "thread archive "* | "thread pin "* | "thread update "*)
     echo '{"ok":true}' ;;
   "thread interactions approve" | "thread interactions deny" | "thread interactions answer" | "thread interactions grant")
     echo '{"ok":true}' ;;

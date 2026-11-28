@@ -332,6 +332,24 @@
           (list (nreverse ids) bb-agent-list--events-state
                 (and (string-match-p "? Newer thread" (buffer-string)) t)))))))
 
+(defun bb-agent-tests--list-marked-pin ()
+  "Mark both threads in the list, pin them, and return the pin calls."
+  (bb-agent-tests--with-fake dir
+    (bb-agent)
+    (let ((buffer (get-buffer bb-agent-list-buffer-name)))
+      (bb-agent-tests--wait (lambda () (buffer-local-value 'bb-agent-list--threads buffer)))
+      (with-current-buffer buffer
+        (goto-char (point-min))
+        (bb-agent-list-mark)
+        (bb-agent-list-mark)
+        (let ((marked (length bb-agent-list--marked)))
+          (bb-agent-list-toggle-pin)
+          (bb-agent-tests--wait (lambda () (= 2 (seq-count (lambda (line) (string-prefix-p "thread pin" line))
+                                                           (bb-agent-tests--calls dir)))))
+          (list marked
+                (sort (seq-filter (lambda (line) (string-prefix-p "thread pin" line)) (bb-agent-tests--calls dir))
+                      #'string<)))))))
+
 (defun bb-agent-tests--thread ()
   "Open a thread and return its text once the events arrived, and the calls."
   (bb-agent-tests--with-fake dir
@@ -506,6 +524,9 @@
               (bb-agent-thread--insert-environment-gone)
               (buffer-string))
             "")))
+
+(cort-deftest bb-agent/list-marks
+  '((:equal (bb-agent-tests--list-marked-pin) '(2 ("thread pin thr_1" "thread pin thr_2")))))
 
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer

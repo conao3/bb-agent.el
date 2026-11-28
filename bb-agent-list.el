@@ -31,8 +31,9 @@
 (require 'bb-agent-compose)
 
 (defcustom bb-agent-list-group-by 'none
-  "How the thread list groups threads: `none', `project' or `machine'."
-  :type '(choice (const none) (const project) (const machine))
+  "How the thread list groups threads: `none', `project', `machine' or `section'.
+`section' groups by the sections you name, as the GUI's Custom organizing."
+  :type '(choice (const none) (const project) (const machine) (const section))
   :group 'bb-agent)
 
 (defcustom bb-agent-list-sort 'updated
@@ -64,6 +65,9 @@
 
 (defvar-local bb-agent-list--collapsed nil
   "Group headings that are folded.")
+
+(defvar-local bb-agent-list--marked nil
+  "Ids of the marked threads, which the list's actions apply to.")
 
 (defvar bb-agent-list--events-process nil
   "The bb-events process that follows the thread list.")
@@ -147,7 +151,18 @@
                   (bb-agent--name-of (alist-get 'projectId thread) projects)
                 "No project"))
     ('machine (bb-agent--name-of (alist-get 'environmentHostId thread) machines))
+    ('section (if (alist-get 'sectionId thread)
+                  (bb-agent--name-of (alist-get 'sectionId thread) (bb-agent-list--sections))
+                "Threads"))
     (_ nil)))
+
+(defun bb-agent-list--sections ()
+  "Return the thread sections."
+  (ignore-errors (bb-agent--cached-json "thread" "section" "list")))
+
+(defun bb-agent-list--forget-sections ()
+  "Read the thread sections again the next time they are needed."
+  (remhash '("thread" "section" "list") bb-agent--cache))
 
 (defun bb-agent-list--insert-thread (thread projects machines)
   "Insert the row of THREAD, naming from PROJECTS and MACHINES."
@@ -158,7 +173,8 @@
                       (bb-agent--name-of (alist-get 'projectId thread) projects) ""))
          (machine (bb-agent--short-machine (bb-agent--name-of (alist-get 'environmentHostId thread) machines)
                                            (mapcar (lambda (machine) (alist-get 'name machine)) machines))))
-    (insert " " (bb-agent-list--mark status) " "
+    (insert (if (member (alist-get 'id thread) bb-agent-list--marked) (propertize "*" 'face 'warning) " ")
+            (bb-agent-list--mark status) " "
             (propertize (truncate-string-to-width title 70 nil ?\s "…")
                         'face (if (memq status '(unread unread-error waiting)) 'bb-agent-list-unread 'default))
             "  "
@@ -227,7 +243,11 @@ KIND list is read again once for that id."
         (dolist (thread rest)
           (let ((heading (bb-agent-list--group-of thread projects machines)))
             (push thread (alist-get heading groups nil nil #'equal))))
-        (dolist (group (sort groups :key #'car :lessp #'string<))
+        (dolist (group (if (eq bb-agent-list-group-by 'section)
+                           (let ((order (mapcar (lambda (section) (alist-get 'name section)) (bb-agent-list--sections))))
+                             (sort groups :key (lambda (group) (or (seq-position order (car group)) most-positive-fixnum))
+                                   :lessp #'<))
+                         (sort groups :key #'car :lessp #'string<)))
           (when (bb-agent-list--insert-heading (car group) (length (cdr group)))
             (dolist (thread (nreverse (cdr group)))
               (bb-agent-list--insert-thread thread projects machines))))))
@@ -379,21 +399,66 @@ KIND list is read again once for that id."
                             (message "bb: %s" done-message)
                             (bb-agent--schedule-refresh buffer)))))
 
-(defun bb-agent-list-toggle-pin ()
-  "Pin or unpin the thread on the current line."
+(defun bb-agent-list--targets ()
+  "Return the marked threads, or else the thread on the current line."
+  (or (seq-filter (lambda (thread) (member (alist-get 'id thread) bb-agent-list--marked))
+                  bb-agent-list--threads)
+      (when-let* ((thread (bb-agent-list--thread))) (list thread))
+      (user-error "No thread on this line")))
+
+(defun bb-agent-list--act-all (threads function done-message)
+  "Call FUNCTION, which returns a vow, on each of THREADS; report DONE-MESSAGE."
+  (let ((buffer (current-buffer)))
+    (bb-agent--action (vow-all (mapcar function threads))
+                      (lambda (_)
+                        (message "bb: %s" done-message)
+                        (when (buffer-live-p buffer)
+                          (with-current-buffer buffer (setq bb-agent-list--marked nil)))
+                        (bb-agent--schedule-refresh buffer)))))
+
+(defun bb-agent-list--describe (threads)
+  "Return a short description of THREADS for a question."
+  (if (cdr threads) (format "%d threads" (length threads)) (bb-agent-list--title (car threads))))
+
+(defun bb-agent-list-mark ()
+  "Mark the thread on the current line and move to the next one."
   (interactive)
-  (let ((thread (bb-agent-list--thread)))
-    (bb-agent-list--act (bb-agent--run "thread" (if (alist-get 'pinnedAt thread) "unpin" "pin")
-                                       (alist-get 'id thread))
-                        (if (alist-get 'pinnedAt thread) "unpinned" "pinned"))))
+  (when-let* ((id (bb-agent-list--thread-id)))
+    (cl-pushnew id bb-agent-list--marked :test #'equal)
+    (bb-agent-list-redraw))
+  (bb-agent-list-next))
+
+(defun bb-agent-list-unmark ()
+  "Unmark the thread on the current line and move to the next one."
+  (interactive)
+  (when-let* ((id (bb-agent-list--thread-id)))
+    (setq bb-agent-list--marked (delete id bb-agent-list--marked))
+    (bb-agent-list-redraw))
+  (bb-agent-list-next))
+
+(defun bb-agent-list-unmark-all ()
+  "Unmark every thread."
+  (interactive)
+  (setq bb-agent-list--marked nil)
+  (bb-agent-list-redraw))
+
+(defun bb-agent-list-toggle-pin ()
+  "Pin or unpin the marked threads or the thread on the current line."
+  (interactive)
+  (let* ((threads (bb-agent-list--targets))
+         (pin (not (alist-get 'pinnedAt (car threads)))))
+    (bb-agent-list--act-all threads
+                            (lambda (thread) (bb-agent--run "thread" (if pin "pin" "unpin") (alist-get 'id thread)))
+                            (if pin "pinned" "unpinned"))))
 
 (defun bb-agent-list-toggle-read ()
-  "Mark the thread on the current line read or unread."
+  "Mark the marked threads or the thread on the current line read or unread."
   (interactive)
-  (let ((thread (bb-agent-list--thread)))
-    (bb-agent-list--act (bb-agent--run "thread" (if (bb-agent-list--unread-p thread) "read" "unread")
-                                       (alist-get 'id thread))
-                        (if (bb-agent-list--unread-p thread) "marked read" "marked unread"))))
+  (let* ((threads (bb-agent-list--targets))
+         (read (bb-agent-list--unread-p (car threads))))
+    (bb-agent-list--act-all threads
+                            (lambda (thread) (bb-agent--run "thread" (if read "read" "unread") (alist-get 'id thread)))
+                            (if read "marked read" "marked unread"))))
 
 (defun bb-agent-list-rename (title)
   "Rename the thread on the current line to TITLE."
@@ -406,22 +471,103 @@ KIND list is read again once for that id."
   (bb-agent-list--act (bb-agent--run "thread" "regenerate-title" (bb-agent-list--thread-id)) "retitled"))
 
 (defun bb-agent-list-archive ()
-  "Archive the thread on the current line, or unarchive it in the archived list."
+  "Archive the marked threads or the thread on the current line.
+In the archived list, unarchive them."
   (interactive)
-  (let ((thread (bb-agent-list--thread)))
+  (let ((threads (bb-agent-list--targets)))
     (if bb-agent-list--archived
-        (bb-agent-list--act (bb-agent--run "thread" "unarchive" (alist-get 'id thread)) "unarchived")
-      (when (y-or-n-p (format "Archive %s? " (bb-agent-list--title thread)))
-        (bb-agent-list--act (bb-agent--run "thread" "archive" (alist-get 'id thread)) "archived")))))
+        (bb-agent-list--act-all threads (lambda (thread) (bb-agent--run "thread" "unarchive" (alist-get 'id thread)))
+                                "unarchived")
+      (when (y-or-n-p (format "Archive %s? " (bb-agent-list--describe threads)))
+        (bb-agent-list--act-all threads (lambda (thread) (bb-agent--run "thread" "archive" (alist-get 'id thread)))
+                                "archived")))))
 
 (defun bb-agent-list-delete ()
-  "Delete the thread on the current line permanently."
+  "Delete the marked threads or the thread on the current line permanently."
   (interactive)
-  (let ((thread (bb-agent-list--thread)))
-    (when (yes-or-no-p (format "Delete %s permanently? " (bb-agent-list--title thread)))
-      (bb-agent-list--act (bb-agent--run "thread" "delete" (alist-get 'id thread) "--yes"
-                                         "--confirm-child-threads")
-                          "deleted"))))
+  (let ((threads (bb-agent-list--targets)))
+    (when (yes-or-no-p (format "Delete %s permanently? " (bb-agent-list--describe threads)))
+      (bb-agent-list--act-all threads
+                              (lambda (thread) (bb-agent--run "thread" "delete" (alist-get 'id thread) "--yes"
+                                                              "--confirm-child-threads"))
+                              "deleted"))))
+
+(defun bb-agent-list--read-section (prompt)
+  "Read a section with PROMPT; return its id, `none' or a new section's name."
+  (let* ((sections (bb-agent-list--sections))
+         (choices (append (mapcar (lambda (section) (cons (alist-get 'name section) (alist-get 'id section)))
+                                  sections)
+                          '(("(no section)" . none))))
+         (name (completing-read prompt choices)))
+    (or (cdr (assoc name choices)) (string-trim name))))
+
+(defun bb-agent-list-move-to-section (section)
+  "Move the marked threads or the thread on the current line into SECTION.
+SECTION is a section id, `none' to take them out of their section, or
+the name of a new section to create."
+  (interactive (list (bb-agent-list--read-section "Move to section: ")))
+  (let* ((threads (bb-agent-list--targets))
+         (section-id (if (and (stringp section) (not (seq-find (lambda (item) (equal (alist-get 'id item) section))
+                                                                (bb-agent-list--sections))))
+                         (progn
+                           (when (string-empty-p section) (user-error "Name the section"))
+                           (prog1 (alist-get 'id (vow-wait (bb-agent--run-json "thread" "section" "create" section)))
+                             (bb-agent-list--forget-sections)))
+                       section)))
+    (bb-agent-list--act-all threads
+                            (lambda (thread)
+                              (if (eq section-id 'none)
+                                  (bb-agent--run "thread" "update" (alist-get 'id thread) "--clear-section")
+                                (bb-agent--run "thread" "update" (alist-get 'id thread) "--section" section-id)))
+                            (if (eq section-id 'none) "removed from the section" "moved"))))
+
+(defun bb-agent-list-rename-section (id name)
+  "Rename the thread section ID to NAME."
+  (interactive
+   (let ((id (bb-agent-list--read-section "Rename section: ")))
+     (unless (and (stringp id) (seq-find (lambda (item) (equal (alist-get 'id item) id)) (bb-agent-list--sections)))
+       (user-error "Choose an existing section"))
+     (list id (read-string "New name: "))))
+  (bb-agent-list--act (bb-agent--run "thread" "section" "rename" id name) "section renamed")
+  (bb-agent-list--forget-sections))
+
+(defun bb-agent-list-delete-section (id)
+  "Delete the thread section ID; its threads leave the section."
+  (interactive
+   (let ((id (bb-agent-list--read-section "Delete section: ")))
+     (unless (and (stringp id) (seq-find (lambda (item) (equal (alist-get 'id item) id)) (bb-agent-list--sections)))
+       (user-error "Choose an existing section"))
+     (list id)))
+  (when (y-or-n-p "Delete this section? ")
+    (bb-agent-list--act (bb-agent--run "thread" "section" "delete" id) "section deleted")
+    (bb-agent-list--forget-sections)))
+
+(defun bb-agent-list-set-parent (parent)
+  "Make PARENT the parent thread of the thread on the current line.
+PARENT is a thread id, or nil to clear the parent."
+  (interactive
+   (let* ((id (bb-agent-list--thread-id))
+          (choices (append '(("(no parent)" . nil))
+                           (mapcar (lambda (thread) (cons (format "%s  [%s]" (bb-agent-list--title thread)
+                                                                  (alist-get 'id thread))
+                                                          (alist-get 'id thread)))
+                                   (seq-remove (lambda (thread) (equal (alist-get 'id thread) id))
+                                               bb-agent-list--threads)))))
+     (list (cdr (assoc (completing-read "Parent thread: " choices nil t) choices)))))
+  (let ((id (bb-agent-list--thread-id)))
+    (bb-agent-list--act (if parent
+                            (bb-agent--run "thread" "update" id "--parent-thread" parent)
+                          (bb-agent--run "thread" "update" id "--clear-parent-thread"))
+                        (if parent "parent set" "parent cleared"))))
+
+(defun bb-agent-list-parent-notifications (value)
+  "Set which turn outcomes of the thread on the current line wake its parent.
+VALUE is auto, stuck or off, as the GUI's Notify parent menu."
+  (interactive (list (bb-agent--read-choice "Notify parent"
+                                            '(("auto" "auto" "Auto") ("stuck" "stuck" "When stuck")
+                                              ("off" "off" "Off")))))
+  (bb-agent-list--act (bb-agent--run "thread" "update" (bb-agent-list--thread-id) "--parent-notifications" value)
+                      (format "notify parent: %s" value)))
 
 (defun bb-agent-list-copy-link ()
   "Copy the GUI's link to the thread on the current line."
@@ -446,11 +592,15 @@ KIND list is read again once for that id."
   (setq bb-agent-list--archived (not bb-agent-list--archived))
   (bb-agent--refresh-now (current-buffer)))
 
-(defun bb-agent-list-cycle-group ()
-  "Group the threads by nothing, project or machine, in turn."
-  (interactive)
-  (setq bb-agent-list-group-by (pcase bb-agent-list-group-by ('none 'project) ('project 'machine) (_ 'none)))
-  (message "bb: group by %s" bb-agent-list-group-by)
+(defun bb-agent-list-choose-group (group)
+  "Group the threads by GROUP: `none', `project', `machine' or `section'."
+  (interactive
+   (list (bb-agent--read-choice "Organize"
+                                '(("none" none "One list") ("project" project "By project")
+                                  ("machine" machine "By machine") ("section" section "Custom sections"))
+                                (symbol-name bb-agent-list-group-by))))
+  (setq bb-agent-list-group-by group)
+  (message "bb: group by %s" group)
   (bb-agent-list-redraw))
 
 (defun bb-agent-list-choose-sort (sort)
@@ -523,8 +673,13 @@ Choosing the current order again reverses it, as the GUI's menu does."
   "s" #'bb-agent-list-search
   "/" #'bb-agent-list-search
   "A" #'bb-agent-list-toggle-archived
-  "O" #'bb-agent-list-cycle-group
-  "S" #'bb-agent-list-choose-sort)
+  "O" #'bb-agent-list-choose-group
+  "S" #'bb-agent-list-choose-sort
+  "m" #'bb-agent-list-mark
+  "u" #'bb-agent-list-unmark
+  "U" #'bb-agent-list-unmark-all
+  ">" #'bb-agent-list-move-to-section
+  "<" #'bb-agent-list-set-parent)
 
 (define-derived-mode bb-agent-list-mode special-mode "bb threads"
   "Major mode that lists bb threads and follows their changes.
