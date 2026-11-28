@@ -436,6 +436,17 @@
             "\n  Background (1)\n    Run sleep 300  local_bash\n    [Stop]\n")
     (:equal (with-temp-buffer
               (setq-local bb-agent-thread--timeline (bb-agent-timeline-create))
+              (bb-agent-timeline-apply bb-agent-thread--timeline
+                                       (bb-agent-tests--event
+                                        5 "item/started"
+                                        '((item . ((type . "backgroundTask") (id . "i4") (taskStatus . "running")
+                                                   (taskType . "local_workflow") (workflowName . "review")
+                                                   (workflow . ((agents . (((state . "done")) ((state . "running")))))))))))
+              (bb-agent-thread--insert-background (bb-agent-thread--background-tasks))
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "\n  Background (1)\n    Workflow review  1/2 agents\n    [Stop]\n")
+    (:equal (with-temp-buffer
+              (setq-local bb-agent-thread--timeline (bb-agent-timeline-create))
               (dolist (event (list (bb-agent-tests--event
                                     5 "item/started"
                                     '((item . ((type . "backgroundTask") (id . "i3") (taskStatus . "running")))))

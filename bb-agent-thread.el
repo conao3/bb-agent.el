@@ -260,7 +260,18 @@ The GUI shows the same card above its composer."
   (dolist (task tasks)
     (let ((data (bb-agent-item-data task)))
       (bb-agent-timeline--insert-body
-       (format "%s  %s" (or (alist-get 'description data) "task") (or (alist-get 'taskType data) ""))
+       (let ((agents (bb-agent-timeline--get data 'workflow 'agents)))
+         (string-join
+          (delq nil (list (if (alist-get 'workflowName data)
+                              (format "Workflow %s" (alist-get 'workflowName data))
+                            (or (alist-get 'description data) "task"))
+                          (when agents
+                            (format "%d/%d agents"
+                                    (seq-count (lambda (agent) (member (alist-get 'state agent) '("done" "failed" "skipped")))
+                                               agents)
+                                    (length agents)))
+                          (unless (alist-get 'workflowName data) (alist-get 'taskType data))))
+          "  "))
        'default)))
   (insert "    ")
   (insert-text-button "[Stop]" 'action (lambda (_) (bb-agent-thread-stop)) 'follow-link t)
