@@ -257,8 +257,7 @@ KIND list is read again once for that id."
 (defun bb-agent-list--fit-layout ()
   "Return the title's columns and the other columns that fit the list's window.
 A narrow window drops the provider, then the machine, then the project,
-so that the title keeps 30 columns, as the GUI's sidebar shows the title
-and the age."
+so that the title keeps 30 columns."
   (let ((width (if-let* ((window (get-buffer-window (current-buffer) t)))
                    (window-body-width window)
                  most-positive-fixnum))

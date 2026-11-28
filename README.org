@@ -56,7 +56,7 @@ The thread list, with pinned threads first and a state mark before each title.  
 | =◌=  | A background task runs                           |
 | =…=  | Messages wait in the queue                       |
 
-The mode line shows whether bb-agent.el follows the server (=live=) and how many threads wait.  In a narrow window, the list leaves out the provider, then the machine, then the project, so that the title keeps its room, as the GUI's sidebar does.
+The mode line shows whether bb-agent.el follows the server (=live=) and how many threads wait.  In a narrow window, the list leaves out the provider, then the machine, then the project, so that the title keeps its room.
 
 | Key           | Action                                                                  |
 |---------------+-------------------------------------------------------------------------|
