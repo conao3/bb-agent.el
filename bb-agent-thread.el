@@ -620,8 +620,7 @@ pull request menu."
       (with-current-buffer compose
         (rename-buffer (format "*bb compose: %s*" (truncate-string-to-width (or (bb-agent-thread--title-of meta) id) 50 nil nil "…")) t)))
     (setq bb-agent-thread--queue
-          (when (> (or (alist-get 'queuedMessageCount (alist-get 'thread meta)) 0) 0)
-            (condition-case nil (vow-await (bb-agent--run-json "thread" "queue" "list" id)) (error nil))))
+          (condition-case nil (vow-await (bb-agent--run-json "thread" "queue" "list" id)) (error nil)))
     (force-mode-line-update)
     (let ((context (condition-case nil
                        (vow-await (bb-agent--run-json "thread" "context" id))

@@ -333,8 +333,8 @@ They are the agent's commands and the GUI's own handoff."
   "Send the message.
 To a working thread, the message is queued as its next turn, or with
 STEER (\\[universal-argument]) it steers the running turn, as
-`bb-agent-compose-followup' says.  In a new thread's composer, start
-the thread."
+`bb-agent-compose-followup' says.  STEER may also name the delivery,
+\"queue\" or \"steer\".  In a new thread's composer, start the thread."
   (interactive "P")
   (let ((text (string-trim (buffer-string)))
         (buffer (current-buffer)))
@@ -359,7 +359,8 @@ the thread."
      (t
       (let* ((id bb-agent-compose-thread-id)
              (running (bb-agent-thread-running-p id))
-             (mode (cond ((not running) "auto")
+             (mode (cond ((stringp steer) steer)
+                         ((not running) "auto")
                          ((eq (not steer) (eq bb-agent-compose-followup 'queue)) "queue")
                          (t "steer"))))
         (bb-agent--action
@@ -480,31 +481,11 @@ the prompt the GUI's Handoff writes: Continue from @thread:ID."
 ;;; Queue
 
 (defun bb-agent-compose-queue ()
-  "Show the queued messages of the composer's thread."
+  "Queue the message as the thread's next turn."
   (interactive)
-  (let ((id (or bb-agent-compose-thread-id (user-error "A new thread has no queue"))))
-    (bb-agent--action
-     (bb-agent--run-json "thread" "queue" "list" id)
-     (lambda (queue)
-       (if (null queue)
-           (message "bb: nothing is queued")
-         (let* ((choices (mapcar (lambda (entry)
-                                   (cons (truncate-string-to-width
-                                          (replace-regexp-in-string
-                                           "\n" " " (format "%s" (or (alist-get 'text entry)
-                                                                     (alist-get 'message entry) "")))
-                                          70 nil nil "…")
-                                         (alist-get 'id entry)))
-                                 queue))
-                (entry (cdr (assoc (completing-read "Queued message: " choices nil t) choices)))
-                (action (completing-read "Do: " '("send now" "steer now" "delete") nil t)))
-           (bb-agent--action
-            (pcase action
-              ("send now" (bb-agent--run "thread" "queue" "send" id entry))
-              ("steer now" (bb-agent--run "thread" "queue" "send" id entry "--mode" "steer"))
-              (_ (bb-agent--run "thread" "queue" "delete" id entry)))
-            (lambda (_) (message "bb: %s" action)))))))))
-
+  (unless bb-agent-compose-thread-id
+    (user-error "A new thread has no queue"))
+  (bb-agent-compose-send "queue"))
 
 ;;; Mode and entry
 

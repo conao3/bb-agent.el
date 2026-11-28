@@ -551,6 +551,13 @@
               (buffer-substring-no-properties (point-min) (point-max)))
             "bb  1.0.0  →  1.1.0 available (a: update bb)\n\nhost-a\n  Codex          0.1           →  0.2 (p: update CLIs)\n")))
 
+(cort-deftest bb-agent/list-nests-children
+  '((:equal (mapcar (lambda (entry) (cons (alist-get 'id (car entry)) (cdr entry)))
+                    (bb-agent-list--nest '(((id . "a")) ((id . "b") (parentThreadId . "a"))
+                                           ((id . "c")) ((id . "d") (parentThreadId . "b"))
+                                           ((id . "e") (parentThreadId . "gone")))))
+            '(("a" . 0) ("b" . 1) ("d" . 2) ("c" . 0) ("e" . 0)))))
+
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer
               (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))

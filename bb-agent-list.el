@@ -164,11 +164,41 @@
   "Read the thread sections again the next time they are needed."
   (remhash '("thread" "section" "list") bb-agent--cache))
 
-(defun bb-agent-list--insert-thread (thread projects machines)
-  "Insert the row of THREAD, naming from PROJECTS and MACHINES."
+(defun bb-agent-list--nest (threads)
+  "Return THREADS with each child after its parent, as (THREAD . DEPTH).
+A thread whose parent is not among THREADS stays at the top level."
+  (let* ((ids (mapcar (lambda (thread) (alist-get 'id thread)) threads))
+         (children (make-hash-table :test #'equal))
+         (result nil))
+    (dolist (thread threads)
+      (let ((parent (alist-get 'parentThreadId thread)))
+        (when (and parent (member parent ids))
+          (push thread (gethash parent children)))))
+    (cl-labels ((walk (thread depth)
+                  (push (cons thread depth) result)
+                  (dolist (child (reverse (gethash (alist-get 'id thread) children)))
+                    (walk child (1+ depth)))))
+      (dolist (thread threads)
+        (let ((parent (alist-get 'parentThreadId thread)))
+          (unless (and parent (member parent ids))
+            (walk thread 0)))))
+    (nreverse result)))
+
+(defun bb-agent-list--insert-threads (threads projects machines)
+  "Insert the rows of THREADS with children under their parents.
+PROJECTS and MACHINES name the columns."
+  (dolist (entry (bb-agent-list--nest threads))
+    (bb-agent-list--insert-thread (car entry) projects machines (cdr entry))))
+
+(defun bb-agent-list--insert-thread (thread projects machines &optional depth)
+  "Insert the row of THREAD, naming from PROJECTS and MACHINES.
+DEPTH is how deep THREAD is under its parent threads."
   (let* ((status (bb-agent-list--status thread))
          (start (point))
-         (title (bb-agent-list--title thread))
+         (title (concat (if (and depth (> depth 0))
+                            (concat (make-string (* 2 (1- depth)) ?\s) "↳ ")
+                          "")
+                        (bb-agent-list--title thread)))
          (project (if (alist-get 'projectId thread)
                       (bb-agent--name-of (alist-get 'projectId thread) projects) ""))
          (machine (bb-agent--short-machine (bb-agent--name-of (alist-get 'environmentHostId thread) machines)
@@ -233,12 +263,12 @@ KIND list is read again once for that id."
       (insert (propertize "Archived threads\n" 'face 'bb-agent-list-group)))
     (when pinned
       (when (bb-agent-list--insert-heading "Pinned" (length pinned))
-        (dolist (thread pinned) (bb-agent-list--insert-thread thread projects machines))))
+        (bb-agent-list--insert-threads pinned projects machines)))
     (if (eq bb-agent-list-group-by 'none)
         (progn
           (when pinned (bb-agent-list--insert-heading "Threads" (length rest)))
           (unless (and pinned (member "Threads" bb-agent-list--collapsed))
-            (dolist (thread rest) (bb-agent-list--insert-thread thread projects machines))))
+            (bb-agent-list--insert-threads rest projects machines)))
       (let ((groups nil))
         (dolist (thread rest)
           (let ((heading (bb-agent-list--group-of thread projects machines)))
@@ -249,8 +279,7 @@ KIND list is read again once for that id."
                                    :lessp #'<))
                          (sort groups :key #'car :lessp #'string<)))
           (when (bb-agent-list--insert-heading (car group) (length (cdr group)))
-            (dolist (thread (nreverse (cdr group)))
-              (bb-agent-list--insert-thread thread projects machines))))))
+            (bb-agent-list--insert-threads (nreverse (cdr group)) projects machines)))))
     (when (null threads)
       (insert (propertize (if bb-agent-list--archived "No archived threads.\n" "No threads.  Press + to start one.\n")
                           'face 'shadow)))
@@ -487,10 +516,9 @@ MODE defaults to `special-mode'."
         (progn (goto-char (1- previous)) (beginning-of-line))
       (message "No earlier threads"))))
 
-(defun bb-agent-list-next-attention ()
-  "Move to the next thread that waits for an answer or has unread news."
-  (interactive)
-  (let ((position (next-single-property-change (line-end-position) 'bb-agent-thread))
+(defun bb-agent-list--next-attention-from (position)
+  "Return the start of the first row after POSITION that needs the user, or nil."
+  (let ((position (next-single-property-change position 'bb-agent-thread))
         found)
     (while (and position (not found))
       (let* ((id (get-text-property position 'bb-agent-thread))
@@ -499,7 +527,15 @@ MODE defaults to `special-mode'."
         (if (and thread (memq (bb-agent-list--status thread) '(waiting unread unread-error)))
             (setq found position)
           (setq position (next-single-property-change position 'bb-agent-thread)))))
-    (if found (goto-char found) (message "Nothing else needs you"))))
+    found))
+
+(defun bb-agent-list-next-attention ()
+  "Move to the next thread that waits for an answer or has unread news.
+After the last one, start again from the top."
+  (interactive)
+  (let ((found (or (bb-agent-list--next-attention-from (line-end-position))
+                   (bb-agent-list--next-attention-from (point-min)))))
+    (if found (goto-char found) (message "Nothing needs you"))))
 
 (defun bb-agent-list--act (vow done-message)
   "Report VOW with DONE-MESSAGE and refresh the list."
@@ -607,6 +643,11 @@ In the archived list, unarchive them."
          (choices (append (mapcar (lambda (section) (cons (alist-get 'name section) (alist-get 'id section)))
                                   sections)
                           '(("(no section)" . none))))
+         (minibuffer-local-completion-map
+          (let ((map (make-sparse-keymap)))
+            (set-keymap-parent map minibuffer-local-completion-map)
+            (keymap-set map "SPC" #'self-insert-command)
+            map))
          (name (completing-read prompt choices)))
     (or (cdr (assoc name choices)) (string-trim name))))
 
@@ -648,7 +689,7 @@ the name of a new section to create."
        (user-error "Choose an existing section"))
      (list id)))
   (when (y-or-n-p "Delete this section? ")
-    (bb-agent-list--act (bb-agent--run "thread" "section" "delete" id) "section deleted")
+    (bb-agent-list--act (bb-agent--run "thread" "section" "delete" id "--yes") "section deleted")
     (bb-agent-list--forget-sections)))
 
 (defun bb-agent-list-set-parent (parent)
