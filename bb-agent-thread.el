@@ -306,6 +306,59 @@ The GUI shows the same card above its composer."
     (insert " "))
   (insert "\n"))
 
+(defun bb-agent-thread--insert-context (snapshot)
+  "Insert the context window SNAPSHOT of `bb thread context' as the GUI's details."
+  (let ((used (alist-get 'usedTokens snapshot))
+        (window (alist-get 'contextWindowTokens snapshot)))
+    (insert (propertize (if (and (numberp used) (numberp window) (> window 0))
+                            (format "Context window %d%% used" (round (* 100.0 (/ (float used) window))))
+                          "Context window")
+                        'face 'bold)
+            "\n")
+    (when (numberp used)
+      (insert (format "  %s of %s tokens%s%s\n"
+                      (bb-agent-thread--number used) (if (numberp window) (bb-agent-thread--number window) "?")
+                      (if (numberp (alist-get 'autoCompactAtTokens snapshot))
+                          (format ", autocompact at %s" (bb-agent-thread--number (alist-get 'autoCompactAtTokens snapshot)))
+                        "")
+                      (if (eq (alist-get 'estimated snapshot) t) " (estimated)" ""))))
+    (insert "\n")
+    (dolist (category (alist-get 'categories snapshot))
+      (insert (format "%-34s %10s%s\n" (alist-get 'label category)
+                      (bb-agent-thread--number (alist-get 'tokens category))
+                      (if (equal (alist-get 'kind category) "used") ""
+                        (format "  (%s)" (alist-get 'kind category)))))
+      (dolist (entry (alist-get 'entries category))
+        (insert (propertize (format "  %-32s %10s\n" (truncate-string-to-width (or (alist-get 'label entry) "") 32 nil nil "…")
+                                    (bb-agent-thread--number (alist-get 'tokens entry)))
+                            'face 'shadow))))))
+
+(defun bb-agent-thread--number (number)
+  "Return NUMBER with thousands separators, or an empty string."
+  (if (numberp number)
+      (let ((text (number-to-string number)))
+        (while (string-match "\\([0-9]\\)\\([0-9]\\{3\\}\\)\\(,\\|\\'\\)" text)
+          (setq text (replace-match "\\1,\\2\\3" t nil text)))
+        text)
+    ""))
+
+(defun bb-agent-thread-context ()
+  "Show what fills the thread's context window, as the GUI's details do."
+  (interactive)
+  (let ((id (bb-agent-thread--id))
+        (title (bb-agent-thread--title)))
+    (bb-agent--action
+     (bb-agent--run-json "thread" "context" id)
+     (lambda (output)
+       (let ((buffer (get-buffer-create (format "*bb context: %s*" title))))
+         (with-current-buffer buffer
+           (let ((inhibit-read-only t))
+             (erase-buffer)
+             (bb-agent-thread--insert-context (bb-agent-timeline--get output 'usage 'snapshot))
+             (goto-char (point-min)))
+           (special-mode))
+         (pop-to-buffer buffer))))))
+
 (defun bb-agent-thread-pull-request (action)
   "Run ACTION on the pull request of the thread's environment.
 ACTION is `open', `copy', `ready', `draft' or `merge', as in the GUI's
@@ -872,7 +925,8 @@ Killing the buffer closes the terminal on the server."
   "C" #'bb-agent-thread-compact
   "K" #'bb-agent-thread-clear
   "G" #'bb-agent-thread-reload
-  "M" #'bb-agent-thread-pull-request)
+  "M" #'bb-agent-thread-pull-request
+  "x" #'bb-agent-thread-context)
 
 (define-derived-mode bb-agent-thread-mode special-mode "bb thread"
   "Major mode that shows a bb thread and follows it live.

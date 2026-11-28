@@ -465,6 +465,18 @@
     (:equal (bb-agent-thread--pull-request-actions '((state . "merged")))
             '(open copy))))
 
+(cort-deftest bb-agent/context-details
+  '((:equal (bb-agent-thread--number 1234567) "1,234,567")
+    (:equal (with-temp-buffer
+              (bb-agent-thread--insert-context
+               '((usedTokens . 103843) (contextWindowTokens . 1000000) (autoCompactAtTokens . 967000)
+                 (estimated . t)
+                 (categories . (((label . "Skills") (kind . "used") (tokens . 6865)
+                                 (entries . (((label . "dataviz") (tokens . 120)))))
+                                ((label . "Free space") (kind . "free") (tokens . 863157))))))
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "Context window 10% used\n  103,843 of 1,000,000 tokens, autocompact at 967,000 (estimated)\n\nSkills                                  6,865\n  dataviz                                 120\nFree space                            863,157  (free)\n")))
+
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer
               (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))
