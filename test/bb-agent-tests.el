@@ -477,6 +477,25 @@
               (buffer-substring-no-properties (point-min) (point-max)))
             "Context window 10% used\n  103,843 of 1,000,000 tokens, autocompact at 967,000 (estimated)\n\nSkills                                  6,865\n  dataviz                                 120\nFree space                            863,157  (free)\n")))
 
+(cort-deftest bb-agent/todo-and-environment-cards
+  '((:equal (with-temp-buffer
+              (bb-agent-thread--insert-todos '(((step . "Read") (status . "completed"))
+                                               ((step . "Fix") (status . "active"))
+                                               ((step . "Test") (status . "pending"))))
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "\n  Todos (1/3)\n    ✓ Read\n    ▸ Fix\n    · Test\n")
+    (:equal (with-temp-buffer
+              (setq-local bb-agent-thread--meta '((thread . ((canRestoreEnvironment . t)))
+                                                  (environment . ((status . "destroyed")))))
+              (bb-agent-thread--insert-environment-gone)
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "\n  Environment unavailable\n    You can still view this thread's history.\n    [Restore workspace]\n")
+    (:equal (with-temp-buffer
+              (setq-local bb-agent-thread--meta '((environment . ((status . "ready")))))
+              (bb-agent-thread--insert-environment-gone)
+              (buffer-string))
+            "")))
+
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer
               (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))

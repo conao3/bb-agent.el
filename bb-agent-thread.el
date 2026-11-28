@@ -209,8 +209,11 @@ Between items, the item before POSITION is the anchor."
       (bb-agent-thread--insert-queue bb-agent-thread--queue))
     (when-let* ((tasks (bb-agent-thread--background-tasks)))
       (bb-agent-thread--insert-background tasks))
+    (when-let* ((todos (bb-agent-thread--todos)))
+      (bb-agent-thread--insert-todos todos))
     (when-let* ((pull (bb-agent-thread--pull-request)))
       (bb-agent-thread--insert-pull-request pull))
+    (bb-agent-thread--insert-environment-gone)
     (when (alist-get 'archivedAt (alist-get 'thread bb-agent-thread--meta))
       (insert "\n" (propertize "  This thread is archived.  Press U to unarchive it.\n" 'face 'shadow)))
     (bb-agent-thread--restore-places places)
@@ -262,6 +265,60 @@ The GUI shows the same card above its composer."
   (insert "    ")
   (insert-text-button "[Stop]" 'action (lambda (_) (bb-agent-thread-stop)) 'follow-link t)
   (insert "\n"))
+
+(defun bb-agent-thread--todos ()
+  "Return the steps of the latest todo list while the thread is active."
+  (when (and bb-agent-thread--timeline
+             (or (bb-agent-timeline-running-p bb-agent-thread--timeline)
+                 (equal (bb-agent-timeline--get bb-agent-thread--meta 'thread 'status) "active")))
+    (when-let* ((item (car (seq-filter (lambda (item)
+                                         (and (eq (bb-agent-item-kind item) 'planSteps)
+                                              (bb-agent-item-completed-at item)))
+                                       (bb-agent-timeline-items bb-agent-thread--timeline)))))
+      (seq-filter (lambda (step) (not (string-empty-p (string-trim (or (alist-get 'step step) "")))))
+                  (alist-get 'steps (bb-agent-item-data item))))))
+
+(defun bb-agent-thread--insert-todos (steps)
+  "Insert the todo STEPS as the GUI's todo card."
+  (let ((done (seq-count (lambda (step) (member (alist-get 'status step) '("completed" "failed"))) steps)))
+    (insert "\n" (propertize (format "  Todos (%d/%d)" done (length steps)) 'face 'bold) "\n")
+    (dolist (step steps)
+      (let ((status (alist-get 'status step)))
+        (insert "    "
+                (pcase status
+                  ((or "completed" "failed") (propertize (format "✓ %s" (alist-get 'step step)) 'face 'shadow))
+                  ("active" (propertize (format "▸ %s" (alist-get 'step step)) 'face 'bb-agent-running))
+                  (_ (format "· %s" (alist-get 'step step))))
+                "\n")))))
+
+(defconst bb-agent-thread--environment-gone
+  '(("destroyed" . "Environment unavailable")
+    ("removed" . "Machine removed")
+    ("removing" . "Machine is being removed")
+    ("cleanup-failed" . "Machine cleanup failed"))
+  "Environment statuses that leave a thread read-only, with the GUI's labels.")
+
+(defun bb-agent-thread--insert-environment-gone ()
+  "Insert the GUI's card for a thread whose environment is gone."
+  (when-let* ((label (cdr (assoc (bb-agent-timeline--get bb-agent-thread--meta 'environment 'status)
+                                 bb-agent-thread--environment-gone))))
+    (insert "\n  " (propertize label 'face 'bb-agent-failed) "\n"
+            "    You can still view this thread's history.\n")
+    (when (eq (bb-agent-timeline--get bb-agent-thread--meta 'thread 'canRestoreEnvironment) t)
+      (insert "    ")
+      (insert-text-button "[Restore workspace]" 'action (lambda (_) (bb-agent-thread-restore-environment))
+                          'follow-link t)
+      (insert "\n"))))
+
+(defun bb-agent-thread-restore-environment ()
+  "Restore the workspace of the thread, when its environment provider can."
+  (interactive)
+  (let ((id (bb-agent-thread--id))
+        (buffer (current-buffer)))
+    (bb-agent--action (bb-agent--run "thread" "restore-environment" id)
+                      (lambda (_)
+                        (message "bb: restoring the workspace")
+                        (bb-agent--refresh-now buffer)))))
 
 (defun bb-agent-thread--pull-request ()
   "Return the pull request of the thread's environment, or nil."
