@@ -1136,10 +1136,16 @@ folds into one Worked for row."
                                                         (bb-agent-item-completed-at item)))
                                    items))
       (let* ((turn (bb-agent-item-turn turn-item))
+             (first-seq (gethash turn (bb-agent-timeline-turn-seqs timeline)))
+             (last-seq (bb-agent-item-seq turn-item))
              (turn-items (seq-filter (lambda (item)
-                                       (and (equal (bb-agent-item-turn item) turn)
-                                            (not (memq (bb-agent-item-kind item) '(turn user provisioning)))
-                                            (not (bb-agent-timeline--hidden-p item))))
+                                       (and (not (memq (bb-agent-item-kind item) '(turn provisioning)))
+                                            (not (bb-agent-timeline--hidden-p item))
+                                            (if (and (numberp first-seq) (numberp last-seq)
+                                                     (numberp (bb-agent-item-created-seq item)))
+                                                (<= first-seq (bb-agent-item-created-seq item) last-seq)
+                                              (and (equal (bb-agent-item-turn item) turn)
+                                                   (not (eq (bb-agent-item-kind item) 'user))))))
                                      items))
              (terminal (car (last (seq-filter (lambda (item) (memq (bb-agent-item-kind item) '(agentMessage error)))
                                               turn-items))))
@@ -1147,9 +1153,10 @@ folds into one Worked for row."
              (groups nil) (group nil))
         (cl-loop for (item next) on summary
                  for following = (or next terminal)
-                 do (if (and (eq (bb-agent-item-kind item) 'agentMessage)
-                             following
-                             (eq (bb-agent-item-kind following) 'agentMessage))
+                 do (if (or (eq (bb-agent-item-kind item) 'user)
+                            (and (eq (bb-agent-item-kind item) 'agentMessage)
+                                 following
+                                 (eq (bb-agent-item-kind following) 'agentMessage)))
                         (progn (when group (push (nreverse group) groups)) (setq group nil))
                       (push item group)))
         (when group (push (nreverse group) groups))
@@ -1171,6 +1178,17 @@ folds into one Worked for row."
         (cond ((gethash item folds) (push (gethash item folds) result))
               ((gethash item members))
               (t (push item result)))))))
+
+(defun bb-agent-timeline--drop-repeated-warnings (items)
+  "Return ITEMS without a warning whose text an earlier warning already showed.
+The GUI shows such a repeated provider warning once."
+  (let ((seen nil))
+    (seq-remove (lambda (item)
+                  (when (eq (bb-agent-item-kind item) 'warning)
+                    (let ((text (string-trim (or (alist-get 'summary (bb-agent-item-data item)) ""))))
+                      (prog1 (member text seen)
+                        (push text seen)))))
+                items)))
 
 (defun bb-agent-timeline--insert-turn-fold (item now)
   "Insert the turn fold ITEM at NOW: a Worked for row over the turn's work."
@@ -1223,7 +1241,7 @@ NOW is the current time in epoch milliseconds, for the elapsed time of
 the work in progress."
   (let* ((now (or now (* 1000 (float-time))))
          (running (bb-agent-timeline-running-p timeline))
-         (items (bb-agent-timeline-item-list timeline))
+         (items (bb-agent-timeline--drop-repeated-warnings (bb-agent-timeline-item-list timeline)))
          (items (if (eq bb-agent-timeline-completed-turns 'collapse)
                     (bb-agent-timeline--collapse items timeline)
                   items))

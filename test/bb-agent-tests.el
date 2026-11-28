@@ -614,6 +614,12 @@
                                           '((category . "config") (summary . "Ignoring 3 settings")))))
             "\n  Configuration warning\n    Ignoring 3 settings\n")
     (:equal (bb-agent-tests--render
+             (list (bb-agent-tests--event 1 "provider/warning"
+                                          '((category . "config") (summary . "Ignoring 3 settings")))
+                   (bb-agent-tests--event 2 "provider/warning"
+                                          '((category . "general") (summary . "Ignoring 3 settings")))))
+            "\n  Configuration warning\n    Ignoring 3 settings\n")
+    (:equal (bb-agent-tests--render
              (list (bb-agent-tests--event 1 "client/turn/requested"
                                           '((requestId . "creq_r") (initiator . "system")
                                             (input . (((type . "text") (text . "Please continue.")

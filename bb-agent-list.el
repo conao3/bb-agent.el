@@ -854,6 +854,9 @@ Choosing the current order again reverses it, as the GUI's menu does."
     (bb-agent-list-events-start)
     (bb-agent--refresh-now buffer)
     (bb-agent-list--check-updates)
+    (vow-catch (vow-then (bb-agent--run-json "settings" "completed-turns")
+                         (lambda (settings) (puthash '("settings" "completed-turns") settings bb-agent--cache)))
+               #'ignore)
     (pop-to-buffer-same-window buffer)
     buffer))
 
