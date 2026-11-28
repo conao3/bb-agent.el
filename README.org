@@ -40,6 +40,10 @@ Then install vow and bb-agent.el:
 bb-agent.el follows the bb GUI's layout: a thread list as the sidebar, a thread buffer as the conversation, and a composer below the thread.
 
 ** Thread list
+[[file:images/thread-list.png]]
+
+The thread list, with pinned threads first and a state mark before each title.  The screenshot shows made-up data in the =modus-operandi= theme.
+
 =M-x bb-agent= lists the threads and follows the server, so rows change while agents work.  Pinned threads come first.  The mark before a title shows the state, as the GUI's sidebar does:
 
 | Mark | State                                            |
@@ -72,6 +76,10 @@ The mode line shows whether bb-agent.el follows the server (=live=) and how many
 | =TAB=      | Fold a group                                 |
 
 ** Thread buffer
+[[file:images/thread.png]]
+
+A thread that waits for an approval, with the composer below it.  The screenshot shows made-up data in the =modus-operandi= theme.
+
 A thread buffer shows the conversation as the GUI's timeline: your messages, the agent's replies, and the work between them folded into one summary line, such as =Explored 3 files, ran 2 commands=.  It streams the agent's text and command output while a turn runs.  An approval, a plan or a question shows as a card with buttons; =RET= on a button answers it.  A queued message shows as a card with =[Send now]=, =[Steer now]= and =[Delete]=.
 
 | Key            | Action                                      |
@@ -93,6 +101,10 @@ A thread buffer shows the conversation as the GUI's timeline: your messages, the
 | =G=            | Load the whole thread again                 |
 
 ** Composer
+[[file:images/composer.png]]
+
+The composer of a new thread, below the thread list.  The screenshot shows made-up data in the =modus-operandi= theme.
+
 The composer is a text buffer below the thread.  Its header line shows the model, the reasoning level, the permission mode and the toggles.  Type =@= to complete a path in the environment and =/= at the start to complete a command.  =M-x bb-agent-new-thread= (or =+= in the list) opens a composer for a new thread, which starts in the project's checkout, as the GUI does by default.
 
 | Key       | Action                                           |
