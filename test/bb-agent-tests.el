@@ -544,10 +544,9 @@
               (bb-agent-list--insert-updates
                '((app . ((currentVersion . "1.0.0") (latestVersion . "1.1.0") (updateAvailable . t)))
                  (machines . (((host . ((name . "host-a")))
-                               (providerStatus . (((key . "codex")
-                                                   (value . ((displayName . "Codex") (installed . t)
-                                                             (currentVersion . "0.1") (latestVersion . "0.2")
-                                                             (needsUpdate . t)))))))))))
+                               (providerStatus . ((codex . ((displayName . "Codex") (installed . t)
+                                                            (currentVersion . "0.1") (latestVersion . "0.2")
+                                                            (needsUpdate . t))))))))))
               (buffer-substring-no-properties (point-min) (point-max)))
             "bb  1.0.0  →  1.1.0 available (a: update bb)\n\nhost-a\n  Codex          0.1           →  0.2 (p: update CLIs)\n")))
 

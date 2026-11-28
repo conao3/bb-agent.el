@@ -335,6 +335,7 @@ MODE defaults to `special-mode'."
         (funcall insert)
         (goto-char (point-min))))
     (pop-to-buffer buffer)
+    (redisplay)
     buffer))
 
 (defun bb-agent-list--insert-usage (usage)
@@ -374,9 +375,9 @@ MODE defaults to `special-mode'."
   (dolist (machine (alist-get 'machines status))
     (insert "\n" (propertize (format "%s" (bb-agent-timeline--get machine 'host 'name)) 'face 'bold) "\n")
     (dolist (entry (alist-get 'providerStatus machine))
-      (let ((value (alist-get 'value entry)))
+      (let ((value (cdr entry)))
         (insert (format "  %-14s %-12s%s\n"
-                        (or (alist-get 'displayName value) (alist-get 'key entry))
+                        (or (alist-get 'displayName value) (car entry))
                         (or (alist-get 'currentVersion value) (if (eq (alist-get 'installed value) t) "?" "not installed"))
                         (if (eq (alist-get 'needsUpdate value) t)
                             (propertize (format "  →  %s (p: update CLIs)" (or (alist-get 'latestVersion value) "")) 'face 'warning)
