@@ -93,55 +93,66 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
   (or (bb-agent-compose--get :provider)
       (alist-get 'providerId (alist-get 'thread (bb-agent-compose--thread-meta)))))
 
-(defun bb-agent-compose--header ()
-  "Return the header line of the composer."
-  (let ((new (null bb-agent-compose-thread-id)))
-    (concat
-     " "
-     (string-join
+(defun bb-agent-compose--header-items ()
+  "Return the composer's header items as (FULL . SHORT) pairs.
+SHORT is the item in a narrow window, or nil to leave it out."
+  (let ((new (null bb-agent-compose-thread-id))
+        (edit (bb-agent-compose--get :edit)))
+    (cl-flet ((labeled (label value) (cons (format "%s: %s" label value) value))
+              (plain (value) (cons value value)))
       (delq nil
             (list
-             (propertize (cond (new "New thread")
-                               ((bb-agent-compose--get :edit) "Edit message")
-                               (t "Message"))
-                         'face 'bold)
+             (let ((title (propertize (cond (new "New thread") (edit "Edit message") (t "Message"))
+                                      'face 'bold)))
+               (cons title (and edit title)))
              (when new
-               (format "project: %s" (if (bb-agent-compose--get :project)
-                                         (bb-agent--name-of (bb-agent-compose--get :project) (bb-agent--projects))
-                                       "choose with C-c C-o")))
-             (when new (format "machine: %s" (bb-agent--short-machine
-                                              (bb-agent-compose--get :machine)
-                                              (mapcar (lambda (machine) (alist-get 'name machine))
-                                                      (bb-agent--machines)))))
+               (labeled "project" (if (bb-agent-compose--get :project)
+                                      (bb-agent--name-of (bb-agent-compose--get :project) (bb-agent--projects))
+                                    "choose with C-c C-o")))
+             (when new (labeled "machine" (bb-agent--short-machine
+                                           (bb-agent-compose--get :machine)
+                                           (mapcar (lambda (machine) (alist-get 'name machine))
+                                                   (bb-agent--machines)))))
              (when (and new (bb-agent-compose--get :project))
-               (format "env: %s" (pcase (bb-agent-compose--get :environment)
-                                   ('worktree "worktree") (_ "checkout"))))
+               (labeled "env" (pcase (bb-agent-compose--get :environment)
+                                ('worktree "worktree") (_ "checkout"))))
              (when (bb-agent-compose--get :base-branch)
-               (format "branch: %s" (bb-agent-compose--get :base-branch)))
+               (labeled "branch" (bb-agent-compose--get :base-branch)))
              (let ((execution (bb-agent-compose--thread-execution)))
-               (format "model: %s%s"
-                       (or (bb-agent-compose--get :model-name)
-                           (bb-agent-compose--get :model)
-                           (alist-get 'model execution)
-                           (if new (or (bb-agent-compose--get :provider) "default") "thread's"))
-                       (let ((reasoning (or (bb-agent-compose--get :reasoning)
-                                            (and (not (bb-agent-compose--get :model))
-                                                 (alist-get 'reasoningLevel execution)))))
-                         (if reasoning (format " %s" reasoning) ""))))
+               (labeled "model"
+                        (format "%s%s"
+                                (or (bb-agent-compose--get :model-name)
+                                    (bb-agent-compose--get :model)
+                                    (alist-get 'model execution)
+                                    (if new (or (bb-agent-compose--get :provider) "default") "thread's"))
+                                (let ((reasoning (or (bb-agent-compose--get :reasoning)
+                                                     (and (not (bb-agent-compose--get :model))
+                                                          (alist-get 'reasoningLevel execution)))))
+                                  (if reasoning (format " %s" reasoning) "")))))
              (when-let* ((permission (or (bb-agent-compose--get :permission)
                                          (alist-get 'permissionMode (bb-agent-compose--thread-execution)))))
-               (or (car (rassoc permission bb-agent-compose-permission-modes)) permission))
-             (when (bb-agent-compose--get :plan) (propertize "Plan" 'face 'warning))
-             (when (bb-agent-compose--get :fast) "fast")
+               (plain (or (car (rassoc permission bb-agent-compose-permission-modes)) permission)))
+             (when (bb-agent-compose--get :plan) (plain (propertize "Plan" 'face 'warning)))
+             (when (bb-agent-compose--get :fast) (plain "fast"))
              (when (bb-agent-compose--get :files)
-               (format "attached: %s" (mapconcat #'file-name-nondirectory (bb-agent-compose--get :files) ", ")))
-             (when (bb-agent-compose--get :send-at) (format "send at %s" (bb-agent-compose--get :send-at)))
-             (substitute-command-keys
-              (cond (new "\\[bb-agent-compose-send] start")
-                    ((bb-agent-compose--get :edit)
-                     "\\[bb-agent-compose-send] run again from here  \\[bb-agent-compose-cancel-edit] cancel")
-                    (t "\\[bb-agent-compose-send] send")))))
-      "  ·  "))))
+               (labeled "attached" (mapconcat #'file-name-nondirectory (bb-agent-compose--get :files) ", ")))
+             (when (bb-agent-compose--get :send-at) (cons (format "send at %s" (bb-agent-compose--get :send-at))
+                                                          (format "at %s" (bb-agent-compose--get :send-at))))
+             (cons (substitute-command-keys
+                    (cond (new "\\[bb-agent-compose-send] start")
+                          (edit "\\[bb-agent-compose-send] run again from here  \\[bb-agent-compose-cancel-edit] cancel")
+                          (t "\\[bb-agent-compose-send] send")))
+                   nil))))))
+
+(defun bb-agent-compose--header (&optional width)
+  "Return the header line of the composer.
+When the full line is wider than WIDTH columns (the window's width by
+default), the items drop their labels and the key hint."
+  (let* ((items (bb-agent-compose--header-items))
+         (full (concat " " (string-join (mapcar #'car items) "  ·  "))))
+    (if (<= (string-width full) (or width (window-total-width)))
+        full
+      (concat " " (string-join (delq nil (mapcar #'cdr items)) " · ")))))
 
 
 ;;; Choices

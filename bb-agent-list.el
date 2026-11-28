@@ -184,6 +184,9 @@ A thread whose parent is not among THREADS stays at the top level."
             (walk thread 0)))))
     (nreverse result)))
 
+(defvar-local bb-agent-list--layout '(70 project machine provider)
+  "The title's columns and the other columns of the rows drawn last.")
+
 (defun bb-agent-list--insert-threads (threads projects machines)
   "Insert the rows of THREADS with children under their parents.
 PROJECTS and MACHINES name the columns."
@@ -205,16 +208,20 @@ DEPTH is how deep THREAD is under its parent threads."
                                            (mapcar (lambda (machine) (alist-get 'name machine)) machines))))
     (insert (if (member (alist-get 'id thread) bb-agent-list--marked) (propertize "*" 'face 'warning) " ")
             (bb-agent-list--mark status) " "
-            (propertize (truncate-string-to-width title 70 nil ?\s "…")
+            (propertize (truncate-string-to-width title (car bb-agent-list--layout) nil ?\s "…")
                         'face (if (memq status '(unread unread-error waiting)) 'bb-agent-list-unread 'default))
-            "  "
-            (propertize (truncate-string-to-width (if (eq bb-agent-list-group-by 'project) "" project) 16 nil ?\s "…")
-                        'face 'shadow)
-            " "
-            (propertize (truncate-string-to-width machine 8 nil ?\s) 'face 'font-lock-constant-face)
-            " "
-            (propertize (truncate-string-to-width (or (alist-get 'providerId thread) "") 12 nil ?\s)
-                        'face 'shadow)
+            (if (memq 'project bb-agent-list--layout)
+                (concat "  " (propertize (truncate-string-to-width (if (eq bb-agent-list-group-by 'project) "" project)
+                                                                   16 nil ?\s "…")
+                                         'face 'shadow))
+              "")
+            (if (memq 'machine bb-agent-list--layout)
+                (concat " " (propertize (truncate-string-to-width machine 8 nil ?\s) 'face 'font-lock-constant-face))
+              "")
+            (if (memq 'provider bb-agent-list--layout)
+                (concat " " (propertize (truncate-string-to-width (or (alist-get 'providerId thread) "") 12 nil ?\s)
+                                        'face 'shadow))
+              "")
             " "
             (propertize (bb-agent-list--age (alist-get 'updatedAt thread)) 'face 'shadow)
             "\n")
@@ -247,8 +254,31 @@ KIND list is read again once for that id."
       (remhash (list kind "list") bb-agent--cache)
       (ignore-errors (funcall fetch)))))
 
+(defun bb-agent-list--fit-layout ()
+  "Return the title's columns and the other columns that fit the list's window.
+A narrow window drops the provider, then the machine, then the project,
+so that the title keeps 30 columns, as the GUI's sidebar shows the title
+and the age."
+  (let ((width (if-let* ((window (get-buffer-window (current-buffer) t)))
+                   (window-body-width window)
+                 most-positive-fixnum))
+        (columns '((project . 18) (machine . 9) (provider . 13))))
+    (catch 'found
+      (dolist (shown '((project machine provider) (project machine) (project) ()))
+        (let ((rest (- width 7 (apply #'+ (mapcar (lambda (column) (alist-get column columns)) shown)))))
+          (when (>= rest 30)
+            (throw 'found (cons (min 70 rest) shown)))))
+      (list (max 10 (- width 7))))))
+
+(defun bb-agent-list--window-resized (window)
+  "Redraw the list in WINDOW when its width changes the layout of the rows."
+  (with-current-buffer (window-buffer window)
+    (unless (equal (bb-agent-list--fit-layout) bb-agent-list--layout)
+      (bb-agent-list-redraw))))
+
 (defun bb-agent-list-redraw ()
   "Redraw the thread list, keeping point on the same thread."
+  (setq bb-agent-list--layout (bb-agent-list--fit-layout))
   (let* ((thread-at-point (get-text-property (point) 'bb-agent-thread))
          (group-at-point (get-text-property (point) 'bb-agent-group))
          (line (line-number-at-pos))
@@ -842,7 +872,8 @@ Choosing the current order again reverses it, as the GUI's menu does."
   (setq-local bb-agent--refresh-function #'bb-agent-list--refresh)
   (setq-local revert-buffer-function (lambda (&rest _) (bb-agent--refresh-now (current-buffer))))
   (setq-local mode-line-process '(:eval (bb-agent-list--mode-line)))
-  (setq-local truncate-lines t))
+  (setq-local truncate-lines t)
+  (add-hook 'window-size-change-functions #'bb-agent-list--window-resized nil t))
 
 (defun bb-agent-list ()
   "List the bb threads and follow their changes."

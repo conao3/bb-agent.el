@@ -442,6 +442,19 @@
                 (append editing (list (buffer-string) (bb-agent-compose--get :edit)))))
             '("First line\nSecond line" t "" nil))))
 
+(cort-deftest bb-agent/compose-header-fits
+  '((:equal (with-temp-buffer
+              (bb-agent-compose-mode)
+              (setq-local bb-agent-compose-thread-id "thr_x")
+              (bb-agent-compose--set :model "claude-sonnet-5-5")
+              (bb-agent-compose--set :model-name "Sonnet 5.5")
+              (bb-agent-compose--set :reasoning "high")
+              (bb-agent-compose--set :permission "accept-edits")
+              (list (substring-no-properties (bb-agent-compose--header 200))
+                    (substring-no-properties (bb-agent-compose--header 40))))
+            '(" Message  ·  model: Sonnet 5.5 high  ·  Accept Edits  ·  C-c C-c send"
+              " Sonnet 5.5 high · Accept Edits"))))
+
 (cort-deftest bb-agent/background-card
   '((:equal (with-temp-buffer
               (setq-local bb-agent-thread--timeline (bb-agent-timeline-create))
@@ -551,6 +564,21 @@
                                                             (needsUpdate . t))))))))))
               (buffer-substring-no-properties (point-min) (point-max)))
             "bb  1.0.0  →  1.1.0 available (a: update bb)\n\nhost-a\n  Codex          0.1           →  0.2 (p: update CLIs)\n")))
+
+(cort-deftest bb-agent/list-fits-window
+  '((:equal (with-temp-buffer (bb-agent-list--fit-layout)) '(70 project machine provider))
+    (:equal (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) t))
+                      ((symbol-function 'window-body-width) (lambda (&rest _) 100)))
+              (bb-agent-list--fit-layout))
+            '(53 project machine provider))
+    (:equal (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) t))
+                      ((symbol-function 'window-body-width) (lambda (&rest _) 63)))
+              (bb-agent-list--fit-layout))
+            '(38 project))
+    (:equal (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) t))
+                      ((symbol-function 'window-body-width) (lambda (&rest _) 30)))
+              (bb-agent-list--fit-layout))
+            '(23))))
 
 (cort-deftest bb-agent/list-nests-children
   '((:equal (mapcar (lambda (entry) (cons (alist-get 'id (car entry)) (cdr entry)))
