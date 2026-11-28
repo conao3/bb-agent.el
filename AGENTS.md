@@ -1,0 +1,33 @@
+# AGENTS.md
+
+`bb-agent.el` is an Emacs Lisp package: an Emacs frontend for bb that follows and drives agent threads through the `bb` CLI and `bb-events`.
+
+## Layout
+
+- `bb-agent.el`: the package.
+- `test/bb-agent-tests.el`: tests written with cort. The test file does not provide a feature, as MELPA requires.
+- `test/fake-bb`, `test/fake-bb-events`: stand-ins for the `bb` CLI and bb-events that return canned output and record their calls under `BB_FAKE_DIR`.
+- `Keg`: package recipe and development dependencies for keg.
+- `Makefile`: the deps (vow from GitHub), build, lint, test, and check targets.
+- `flake.nix`: the development shell (Emacs, GNU Make, keg), `nix run` (Emacs with the package and vow loaded), and `nix fmt`.
+- `.github/workflows/ci.yml`: runs `make check` on every Emacs version in the matrix.
+
+## Verification
+
+Run the checks inside the development shell:
+
+```sh
+nix develop --command make check
+```
+
+`make check` runs `keg lint` and the cort tests. CI runs the same target. Changes to what the buffers show are also checked against a real bb server in a GUI Emacs.
+
+## Conventions
+
+- Prefix every symbol with `bb-agent-`; private symbols use `bb-agent--`.
+- Every action calls the `bb` CLI. Read live changes only from bb-events lines (`bb-agent-change-functions`); do not talk to the bb server directly.
+- Asynchronous calls use vow (`vow-process` through `bb-agent--run`). Interactive commands that need a result before asking the user wait with `vow-wait`; the action after the question runs asynchronously.
+- Pass user text to the CLI through `--message-file` / `--prompt-file` (a private temporary file), never as an argument, so text that starts with `-` is not read as an option.
+- A buffer refreshes at most once at a time; a notification during a refresh runs one more refresh afterwards.
+- Keep the lower bound of `Package-Requires` in the CI matrix. The lower bound is the latest stable Emacs release at the time the package is created.
+- When a workflow or a `uses:` line changes, run `gh actions-lock` and commit `.github/workflows/actions.lock` together with the workflow.

@@ -1,0 +1,39 @@
+#!/bin/sh
+# A stand-in for the bb CLI that returns canned output and records its calls.
+dir="${BB_FAKE_DIR:?}"
+printf '%s\n' "$*" >> "$dir/calls"
+copy_file_argument() {
+  name="$1"
+  flag="$2"
+  shift 2
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "$flag" ]; then
+      cp "$2" "$dir/$name"
+      stat -c %a "$2" > "$dir/$name.mode" 2>/dev/null || stat -f %Lp "$2" > "$dir/$name.mode"
+      printf '%s\n' "$2" > "$dir/$name.path"
+      return
+    fi
+    shift
+  done
+}
+case "$1 $2 $3" in
+  "project list --json")
+    echo '[{"id":"proj_1","name":"demo"}]' ;;
+  "thread list --json")
+    echo '[{"id":"thr_1","title":"Older thread","status":"idle","projectId":"proj_1","updatedAt":1000,"hasPendingInteraction":false},{"id":"thr_2","title":"Newer thread","status":"active","projectId":"proj_1","updatedAt":2000,"hasPendingInteraction":true}]' ;;
+  "thread log "*)
+    cat "$dir/log" ;;
+  "thread interactions list")
+    echo '[{"id":"pint_1","status":"pending","payload":{"kind":"approval","subject":{"kind":"command","command":"curl -sI https://example.test"},"reason":"Fetch headers"}},{"id":"pint_0","status":"resolved","payload":{"kind":"approval"}}]' ;;
+  "thread interactions approve" | "thread interactions deny")
+    echo '{"ok":true}' ;;
+  "thread tell "*)
+    copy_file_argument message --message-file "$@"
+    echo '{"ok":true}' ;;
+  "thread spawn --project")
+    copy_file_argument prompt --prompt-file "$@"
+    echo '{"id":"thr_new","title":"New thread"}' ;;
+  *)
+    echo "fake-bb: unexpected arguments: $*" >&2
+    exit 1 ;;
+esac

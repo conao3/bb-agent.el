@@ -1,0 +1,9 @@
+;; Keg
+
+(source gnu melpa)
+
+(package
+ (bb-agent
+  (recipe . (bb-agent :fetcher github :repo "conao3/bb-agent.el"))))
+
+(dev-dependency cort)

@@ -1,0 +1,78 @@
+#+title: bb-agent.el
+#+author: conao3
+
+[[https://elispore.conao3.com/?q=repo:conao3/bb-agent.el][https://img.shields.io/badge/elispore-bb--agent.el-c96442.svg?style=flat-square]]
+[[https://github.com/conao3/bb-agent.el/blob/master/LICENSE][https://img.shields.io/github/license/conao3/bb-agent.el.svg?style=flat-square]]
+[[https://github.com/conao3/bb-agent.el/releases][https://img.shields.io/github/tag/conao3/bb-agent.el.svg?style=flat-square]]
+[[https://github.com/conao3/bb-agent.el/actions/workflows/ci.yml][https://github.com/conao3/bb-agent.el/actions/workflows/ci.yml/badge.svg]]
+
+* Description
+bb-agent.el is an Emacs frontend for [[https://github.com/get-bb/bb][bb]], the agent IDE that runs coding agents in threads.  It lists the threads, shows a thread's conversation as it grows, sends messages, answers approval requests and starts new threads.
+
+bb-agent.el uses bb as a headless component.  Every action is a call to the =bb= CLI, and live updates come from [[https://github.com/conao3/ts-bb-events][bb-events]], which streams the bb server's change notifications as JSON lines.  Threads run on the bb server, so they keep running when Emacs exits, and the same threads stay available in the bb desktop app and browser.
+
+This is an unofficial package.  bb-events relies on bb's realtime socket, which bb does not document; [[https://github.com/get-bb/bb/issues/8300][get-bb/bb#8300]] proposes the same stream for the =bb= CLI.
+
+* Install
+bb-agent.el needs Emacs 31.1, [[https://github.com/conao3/vow.el][vow]], the =bb= CLI connected to a bb server, and =bb-events=.
+
+Install =bb-events= with Nix, or build it from its repository:
+
+#+begin_src shell
+  nix profile install github:conao3/ts-bb-events
+#+end_src
+
+Then install vow and bb-agent.el:
+
+#+begin_src emacs-lisp
+  (leaf vow
+    :vc (:url "https://github.com/conao3/vow.el"))
+
+  (leaf bb-agent
+    :vc (:url "https://github.com/conao3/bb-agent.el"))
+#+end_src
+
+* Usage
+=M-x bb-agent= lists the threads, newest first, and follows the server: rows change while agents work, and =!= marks a thread that waits for an answer.  The mode line shows whether bb-agent.el follows the server (=live=) and how many threads wait.
+
+| Key   | Thread list                      | Thread buffer          |
+|-------+----------------------------------+------------------------|
+| =RET= | Open the thread's conversation   |                        |
+| =t=   | Send a message                   | Send a message         |
+| =a=   | Answer an approval or permission | Same                   |
+| =+=   | Start a thread in a project      |                        |
+| =D=   | Archive the thread               |                        |
+| =g=   | Refresh                          | Refresh                |
+
+A thread buffer shows =bb thread log --format minimal=, which includes the agent's text while it is still writing.  It refreshes when the thread changes and keeps point at the end when point was there.
+
+=a= answers approvals (approve or deny) and permission requests (grant for the turn or the session, or deny).  Questions with choices are answered with =bb thread interactions answer= for now.
+
+* Customize
+- =bb-agent-cli-command=: the bb CLI (default ="bb"=).  If =bb= on your =PATH= is babashka, set this to the bb CLI's path.
+- =bb-agent-events-command=: bb-events (default ="bb-events"=).
+- =bb-agent-thread-log-limit=: user turns a thread buffer shows (default 20).
+- =bb-agent-refresh-delay=: seconds to wait after a notification before refreshing (default 0.2).
+- =bb-agent-change-functions=: functions called with each bb-events line, for your own reactions to changes.
+
+* Contribution
+Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.el][keg]].
+
+#+begin_src shell
+  nix develop                       # Enter the development shell
+  make check                        # Run lint and test
+  nix run                           # Start Emacs with bb-agent loaded
+  nix fmt                           # Format the Nix files
+#+end_src
+
+The tests run bb-agent.el against =test/fake-bb= and =test/fake-bb-events=, which return canned output and record their calls.
+
+* License
+#+begin_example
+  General Public License Version 3 (GPLv3)
+  Copyright (c) Naoya Yamashita - https://conao3.com
+  https://github.com/conao3/bb-agent.el/blob/master/LICENSE
+#+end_example
+
+* Author
+- Naoya Yamashita ([[https://github.com/conao3][conao3]])

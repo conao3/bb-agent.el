@@ -1,0 +1,5 @@
+#!/bin/sh
+# A stand-in for bb-events that prints a connected line, then waits.
+printf '%s\n' "$*" > "${BB_FAKE_DIR:?}/events-args"
+printf '%s\n' '{"Type":"connected","ServerUrl":"http://bb.example.test","Targets":[{"Kind":"thread-list"}],"Reconnected":false}'
+exec sleep 60
