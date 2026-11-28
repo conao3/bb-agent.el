@@ -109,7 +109,10 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
                (format "project: %s" (if (bb-agent-compose--get :project)
                                          (bb-agent--name-of (bb-agent-compose--get :project) (bb-agent--projects))
                                        "choose with C-c C-o")))
-             (when new (format "machine: %s" (bb-agent--short-machine (bb-agent-compose--get :machine))))
+             (when new (format "machine: %s" (bb-agent--short-machine
+                                              (bb-agent-compose--get :machine)
+                                              (mapcar (lambda (machine) (alist-get 'name machine))
+                                                      (bb-agent--machines)))))
              (when (and new (bb-agent-compose--get :project))
                (format "env: %s" (pcase (bb-agent-compose--get :environment)
                                    ('worktree "worktree") (_ "checkout"))))

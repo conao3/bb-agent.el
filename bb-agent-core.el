@@ -293,11 +293,17 @@ The call waits for the CLI, so use it in interactive commands only."
   "Return the name of the item with ID among ITEMS, or ID."
   (or (alist-get 'name (seq-find (lambda (item) (equal (alist-get 'id item) id)) items)) id))
 
-(defun bb-agent--short-machine (name)
-  "Return the short form of the machine NAME, as the GUI's badge shows it."
-  (if (and (stringp name) (string-match "\\`conao-nixos-\\(.+\\)\\'" name))
-      (match-string 1 name)
-    (or name "")))
+(defun bb-agent--short-machine (name names)
+  "Return the short form of the machine NAME among the machine NAMES.
+The part up to a hyphen that every name in NAMES shares is dropped, so
+machines named team-a and team-b show as a and b."
+  (let* ((names (seq-filter #'stringp names))
+         (prefix (and (cdr names) (try-completion "" names))))
+    (if (and (stringp name) (stringp prefix) (string-match "\\`.*-" prefix)
+             (string-prefix-p (match-string 0 prefix) name)
+             (< (length (match-string 0 prefix)) (length name)))
+        (substring name (length (match-string 0 prefix)))
+      (or name ""))))
 
 (defun bb-agent--local-machine ()
   "Return the name of the bb machine that runs this Emacs, or nil."

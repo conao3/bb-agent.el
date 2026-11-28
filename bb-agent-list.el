@@ -156,7 +156,8 @@
          (title (bb-agent-list--title thread))
          (project (if (alist-get 'projectId thread)
                       (bb-agent--name-of (alist-get 'projectId thread) projects) ""))
-         (machine (bb-agent--short-machine (bb-agent--name-of (alist-get 'environmentHostId thread) machines))))
+         (machine (bb-agent--short-machine (bb-agent--name-of (alist-get 'environmentHostId thread) machines)
+                                           (mapcar (lambda (machine) (alist-get 'name machine)) machines))))
     (insert " " (bb-agent-list--mark status) " "
             (propertize (truncate-string-to-width title 70 nil ?\s "…")
                         'face (if (memq status '(unread unread-error waiting)) 'bb-agent-list-unread 'default))

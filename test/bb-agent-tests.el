@@ -228,6 +228,11 @@
                       (message . "")))))
             "  Branch switch failed\n")))
 
+(cort-deftest bb-agent/short-machine
+  '((:equal (bb-agent--short-machine "lab-node-alpha" '("lab-node-alpha" "lab-node-beta")) "alpha")
+    (:equal (bb-agent--short-machine "lab-node-alpha" '("lab-node-alpha")) "lab-node-alpha")
+    (:equal (bb-agent--short-machine "alpha" '("alpha" "beta")) "alpha")))
+
 (cort-deftest bb-agent/timeline-answered-question-and-plan
   '((:equal (bb-agent-tests--render (bb-agent-tests--answered-question))
             "  Answered Which color? — Blue\n")
