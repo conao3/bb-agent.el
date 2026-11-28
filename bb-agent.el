@@ -187,23 +187,33 @@ and REST is the text after the last newline."
 
 ;;;###autoload
 (defun bb-agent-events-start ()
-  "Start bb-events so that the bb buffers follow the server."
+  "Start bb-events so that the bb buffers follow the server.
+When bb-events cannot start, record why in the mode line instead of
+signaling, so that the buffers still open without live updates."
   (interactive)
   (unless (process-live-p bb-agent--events-process)
-    (let ((default-directory (bb-agent--local-directory)))
-      (setq bb-agent--events-process
-            (make-process
-             :name "bb-events"
-             :command (append bb-agent-events-command
-                              '("changes" "follow-changes"
-                                "--targets" "Kind=thread-list"))
-             :buffer nil
-             :stderr (get-buffer-create " *bb-events stderr*")
-             :connection-type 'pipe
-             :noquery t
-             :filter #'bb-agent--events-filter
-             :sentinel #'bb-agent--events-sentinel)))
-    (bb-agent--events-set-state 'connecting nil)))
+    (condition-case err
+        (let ((default-directory (bb-agent--local-directory)))
+          (setq bb-agent--events-process
+                (make-process
+                 :name "bb-events"
+                 :command (append bb-agent-events-command
+                                  '("changes" "follow-changes"
+                                    "--targets" "Kind=thread-list"))
+                 :buffer nil
+                 :stderr (get-buffer-create " *bb-events stderr*")
+                 :connection-type 'pipe
+                 :noquery t
+                 :filter #'bb-agent--events-filter
+                 :sentinel #'bb-agent--events-sentinel))
+          (bb-agent--events-set-state 'connecting nil))
+      (error
+       (setq bb-agent--events-process nil)
+       (bb-agent--events-set-state
+        'stopped (format "%s: %s" (car bb-agent-events-command)
+                         (error-message-string err)))
+       (message "bb: cannot start bb-events (%s); set `bb-agent-events-command'"
+                (error-message-string err))))))
 
 (defun bb-agent-events-stop ()
   "Stop bb-events."

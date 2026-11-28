@@ -44,7 +44,9 @@ Then install vow and bb-agent.el:
 | =D=   | Archive the thread               |                        |
 | =g=   | Refresh                          | Refresh                |
 
-A thread buffer shows =bb thread log --format minimal=, which includes the agent's text while it is still writing.  It refreshes when the thread changes and keeps point at the end when point was there.
+A thread buffer shows =bb thread log --format minimal=.  It refreshes whenever the thread changes, including while a turn runs, and keeps point at the end when point was there.
+
+=+= starts the thread with bb's defaults for the project, so bb may create a worktree and a branch for it.
 
 =a= answers approvals (approve or deny) and permission requests (grant for the turn or the session, or deny).  Questions with choices are answered with =bb thread interactions answer= for now.
 

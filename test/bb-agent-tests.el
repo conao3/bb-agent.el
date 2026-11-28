@@ -206,6 +206,26 @@
     (list (bb-agent-tests--file dir "prompt")
           (and (bb-agent--thread-buffers "thr_new") t))))
 
+(defun bb-agent-tests--missing-commands ()
+  "Open the thread list with missing commands and return what it shows."
+  (let ((bb-agent-cli-command '("bb-agent-tests-no-such-bb"))
+        (bb-agent-events-command '("bb-agent-tests-no-such-bb-events"))
+        (inhibit-message t))
+    (unwind-protect
+        (progn
+          (bb-agent)
+          (let ((buffer (get-buffer bb-agent--thread-list-buffer-name)))
+            (bb-agent-tests--wait (lambda () (not (buffer-local-value 'bb-agent--refresh-running buffer))))
+            (list (and buffer t)
+                  bb-agent--events-state
+                  (and (string-match-p "bb-agent-tests-no-such-bb-events" bb-agent--events-detail) t))))
+      (bb-agent-events-stop)
+      (when (get-buffer bb-agent--thread-list-buffer-name)
+        (kill-buffer bb-agent--thread-list-buffer-name)))))
+
+(cort-deftest bb-agent/missing-commands
+  '((:equal (bb-agent-tests--missing-commands) '(t stopped t))))
+
 (cort-deftest bb-agent/list
   '((:equal (bb-agent-tests--list)
             '(("thr_2" "thr_1") connected "changes follow-changes --targets Kind=thread-list"))))
