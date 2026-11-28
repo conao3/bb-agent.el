@@ -44,7 +44,7 @@ bb-agent.el follows the bb GUI's layout: a thread list as the sidebar, a thread 
 
 The thread list, with pinned threads first and a state mark before each title.  The screenshot shows made-up data in the =modus-operandi= theme.
 
-=M-x bb-agent= lists the threads and follows the server, so rows change while agents work.  Pinned threads come first.  The mark before a title shows the state, as the GUI's sidebar does:
+=M-x bb-agent= lists the threads and follows the server, so rows change while agents work.  Pinned threads come first, and a child thread sits under its parent.  The mark before a title shows the state, as the GUI's sidebar does:
 
 | Mark | State                                            |
 |------+--------------------------------------------------|
@@ -58,29 +58,34 @@ The thread list, with pinned threads first and a state mark before each title.  
 
 The mode line shows whether bb-agent.el follows the server (=live=) and how many threads wait.
 
-| Key        | Action                                       |
-|------------+----------------------------------------------|
-| =RET=, =o= | Open the thread (=o= in the other window)    |
-| =n=, =p=   | Next or previous thread                      |
-| =N=        | Next thread that waits for you               |
-| =+=        | Start a new thread                           |
-| =a=        | Answer the thread's approval or question     |
-| =P=, =r=   | Pin or unpin; mark read or unread            |
-| =R=, =T=   | Rename; regenerate the title                 |
-| =D=, =X=   | Archive (or unarchive); delete               |
-| =w=        | Copy the thread's link                       |
-| =s=, =/=   | Search threads                               |
-| =A=        | Show or hide archived threads                |
-| =O=        | Group by none, project or machine            |
-| =S=        | Choose the order; choose it again to reverse |
-| =TAB=      | Fold a group                                 |
+| Key           | Action                                                                  |
+|---------------+-------------------------------------------------------------------------|
+| =RET=, =o=    | Open the thread (=o= in the other window)                               |
+| =n=, =p=      | Next or previous thread                                                 |
+| =N=           | Next thread that waits for you                                          |
+| =+=           | Start a new thread                                                      |
+| =a=           | Answer the thread's approval or question                                |
+| =m=, =u=, =U= | Mark, unmark, unmark all; =P= =r= =D= =X= =>= act on the marked threads |
+| =P=, =r=      | Pin or unpin; mark read or unread                                       |
+| =R=, =T=      | Rename; regenerate the title                                            |
+| =D=, =X=      | Archive (or unarchive); delete                                          |
+| =w=           | Copy the thread's link                                                  |
+| =s=, =/=      | Search threads                                                          |
+| =A=           | Show or hide archived threads                                           |
+| =O=           | Group by none, project, machine or section                              |
+| =>=           | Move into a section, or a new one                                       |
+| =<=           | Set or clear the parent thread                                          |
+| =$=           | Show provider usage                                                     |
+| =V=           | Show updates of bb and the provider CLIs                                |
+| =S=           | Choose the order; choose it again to reverse                            |
+| =TAB=         | Fold a group                                                            |
 
 ** Thread buffer
 [[file:images/thread.png]]
 
 A thread that waits for an approval, with the composer below it.  The screenshot shows made-up data in the =modus-operandi= theme.
 
-A thread buffer shows the conversation as the GUI's timeline: your messages, the agent's replies, and the work between them folded into one summary line, such as =Explored 3 files, ran 2 commands=.  It streams the agent's text and command output while a turn runs.  An approval, a plan or a question shows as a card with buttons; =RET= on a button answers it.  A queued message shows as a card with =[Send now]=, =[Steer now]= and =[Delete]=.
+A thread buffer shows the conversation as the GUI's timeline: your messages, the agent's replies, and the work between them folded into one summary line, such as =Ran 2 commands, explored 3 files=.  It streams the agent's text and command output while a turn runs, and a NEW line marks where unread news starts.  An approval, a plan or a question shows as a card with buttons; =RET= on a button answers it.  Cards also show queued messages (=[Send now]=, =[Steer now]=, =[Delete]=), running background tasks (=[Stop]=), the todo list while the agent works, the environment's pull request, and a thread whose environment is gone (=[Restore workspace]=).
 
 | Key            | Action                                      |
 |----------------+---------------------------------------------|
@@ -96,6 +101,8 @@ A thread buffer shows the conversation as the GUI's timeline: your messages, the
 | =d=            | Show the environment's diff                 |
 | =T=            | Open the environment's terminal             |
 | =i=            | Show the thread's details                   |
+| =x=            | Show what fills the context window          |
+| =M=            | Act on the pull request                     |
 | =w=, =R=       | Copy the link; rename                       |
 | =D=, =U=       | Archive; unarchive                          |
 | =G=            | Load the whole thread again                 |
@@ -105,12 +112,12 @@ A thread buffer shows the conversation as the GUI's timeline: your messages, the
 
 The composer of a new thread, below the thread list.  The screenshot shows made-up data in the =modus-operandi= theme.
 
-The composer is a text buffer below the thread.  Its header line shows the model, the reasoning level, the permission mode and the toggles.  Type =@= to complete a path in the environment and =/= at the start to complete a command.  =M-x bb-agent-new-thread= (or =+= in the list) opens a composer for a new thread, which starts in the project's checkout, as the GUI does by default.
+The composer is a text buffer below the thread.  Its header line shows the model, the reasoning level, the permission mode and the toggles.  Type =@= to complete a path in the environment and =/= at the start to complete a command; =/handoff= hands the thread off to a new thread, as the GUI does.  =M-x bb-agent-new-thread= (or =+= in the list) opens a composer for a new thread, which starts in the project's checkout, as the GUI does by default.
 
 | Key       | Action                                           |
 |-----------+--------------------------------------------------|
 | =C-c C-c= | Send; while the agent works, queue it (or steer) |
-| =C-c C-q= | Queue the message                                |
+| =C-c C-q= | Queue the message as the next turn               |
 | =C-c C-l= | Send at a later time                             |
 | =C-c C-s= | Stop the turn                                    |
 | =C-c C-m= | Choose the model                                 |
@@ -126,6 +133,8 @@ The composer is a text buffer below the thread.  Its header line shows the model
 | =C-c C-b= | Choose the base branch (new thread)              |
 | =C-c C-z= | Go back to the thread                            |
 | =C-c C-g= | Stop editing a message                           |
+
+The other actions are commands: =bb-agent-list-rename-section=, =bb-agent-list-delete-section=, =bb-agent-list-parent-notifications=, =bb-agent-thread-restore-environment=, =bb-agent-usage= and =bb-agent-updates=.
 
 * Customize
 - =bb-agent-cli-command=: the bb CLI (default =("bb")=).  If =bb= on your =PATH= is babashka, set this to the bb CLI's path.
