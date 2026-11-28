@@ -558,15 +558,26 @@ Each element is (LABEL . ARGS), where ARGS follow `bb thread interactions'."
   "Return the thread id in the OUTPUT of `bb thread spawn --json'."
   (or (alist-get 'id output) (alist-get 'id (alist-get 'thread output))))
 
-(defun bb-agent-thread-spawn (project-id prompt)
-  "Start a new bb thread in PROJECT-ID with PROMPT and open it."
-  (interactive (list (bb-agent--read-project) (read-string "Prompt: ")))
+(defun bb-agent--read-machine ()
+  "Read a bb machine, defaulting to the one named after this host."
+  (let* ((names (mapcar (lambda (machine) (alist-get 'name machine))
+                        (vow-wait (bb-agent--run-json "machine" "list"))))
+         (local (seq-find (lambda (name) (equal name (system-name))) names)))
+    (completing-read (format-prompt "Machine" local) names nil t nil nil local)))
+
+(defun bb-agent-thread-spawn (project-id machine prompt)
+  "Start a new bb thread in PROJECT-ID on MACHINE with PROMPT and open it.
+The thread works in the project's checkout on MACHINE, as the GUI does
+by default, without creating a worktree."
+  (interactive (list (bb-agent--read-project) (bb-agent--read-machine)
+                     (read-string "Prompt: ")))
   (when (string-empty-p (string-trim prompt))
     (user-error "Empty prompt"))
   (vow-catch
    (vow-then (bb-agent--with-text-file
               prompt (lambda (file)
                        (bb-agent--run-json "thread" "spawn" "--project" project-id
+                                     "--machine" machine "--environment-provider" "project-checkout"
                                      "--prompt-file" file)))
              (lambda (output) (bb-agent-thread-open (bb-agent--spawned-thread-id output))))
    #'bb-agent--report))

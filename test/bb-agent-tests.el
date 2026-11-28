@@ -201,7 +201,7 @@
   (bb-agent-tests--with-fake dir
     (with-temp-file (expand-file-name "log" dir)
       (insert "started\n"))
-    (bb-agent-thread-spawn "proj_1" "write a test")
+    (bb-agent-thread-spawn "proj_1" "host-a" "write a test")
     (bb-agent-tests--wait (lambda () (bb-agent--thread-buffers "thr_new")))
     (list (bb-agent-tests--file dir "prompt")
           (and (bb-agent--thread-buffers "thr_new") t))))

@@ -46,7 +46,7 @@ Then install vow and bb-agent.el:
 
 A thread buffer shows =bb thread log --format minimal=.  It refreshes whenever the thread changes, including while a turn runs, and keeps point at the end when point was there.
 
-=+= starts the thread with bb's defaults for the project, so bb may create a worktree and a branch for it.
+=+= starts the thread in the project's checkout, as the GUI does by default.
 
 =a= answers approvals (approve or deny) and permission requests (grant for the turn or the session, or deny).  Questions with choices are answered with =bb thread interactions answer= for now.
 
