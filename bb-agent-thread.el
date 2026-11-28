@@ -209,6 +209,8 @@ Between items, the item before POSITION is the anchor."
       (bb-agent-thread--insert-queue bb-agent-thread--queue))
     (when-let* ((tasks (bb-agent-thread--background-tasks)))
       (bb-agent-thread--insert-background tasks))
+    (when-let* ((pull (bb-agent-thread--pull-request)))
+      (bb-agent-thread--insert-pull-request pull))
     (when (alist-get 'archivedAt (alist-get 'thread bb-agent-thread--meta))
       (insert "\n" (propertize "  This thread is archived.  Press U to unarchive it.\n" 'face 'shadow)))
     (bb-agent-thread--restore-places places)
@@ -260,6 +262,78 @@ The GUI shows the same card above its composer."
   (insert "    ")
   (insert-text-button "[Stop]" 'action (lambda (_) (bb-agent-thread-stop)) 'follow-link t)
   (insert "\n"))
+
+(defun bb-agent-thread--pull-request ()
+  "Return the pull request of the thread's environment, or nil."
+  (bb-agent-timeline--get bb-agent-thread--meta 'environment 'pullRequest 'pullRequest))
+
+(defun bb-agent-thread--pull-request-actions (pull)
+  "Return the actions the GUI offers for the pull request PULL."
+  (let ((open (equal (alist-get 'state pull) "open")))
+    (delq nil (list 'open 'copy
+                    (when (and open (eq (alist-get 'isDraft pull) t)) 'ready)
+                    (when (and open (not (eq (alist-get 'isDraft pull) t))) 'draft)
+                    (when open 'merge)))))
+
+(defun bb-agent-thread--pull-request-summary (pull)
+  "Return the one-line state of the pull request PULL."
+  (let ((checks (alist-get 'checks pull))
+        (review (alist-get 'review pull)))
+    (string-join
+     (delq nil
+           (list (format "PR #%s %s%s" (alist-get 'number pull) (or (alist-get 'state pull) "")
+                         (if (eq (alist-get 'isDraft pull) t) " (draft)" ""))
+                 (when (numberp (alist-get 'totalCount checks))
+                   (format "checks %s/%s %s" (alist-get 'passedCount checks)
+                           (alist-get 'totalCount checks) (or (alist-get 'state checks) "")))
+                 (when-let* ((state (alist-get 'state review)))
+                   (unless (equal state "none") (format "review %s" state)))))
+     "  ·  ")))
+
+(defun bb-agent-thread--insert-pull-request (pull)
+  "Insert the pull request PULL as a card with the GUI's actions."
+  (insert "\n  " (propertize (bb-agent-thread--pull-request-summary pull) 'face 'bold) "\n")
+  (when-let* ((title (alist-get 'title pull)))
+    (bb-agent-timeline--insert-body title 'default))
+  (insert "    ")
+  (dolist (action (bb-agent-thread--pull-request-actions pull))
+    (insert-text-button (format "[%s]" (pcase action
+                                         ('open "Open on GitHub") ('copy "Copy link")
+                                         ('ready "Mark ready") ('draft "Convert to draft")
+                                         ('merge "Merge")))
+                        'action (lambda (_) (bb-agent-thread-pull-request action))
+                        'follow-link t)
+    (insert " "))
+  (insert "\n"))
+
+(defun bb-agent-thread-pull-request (action)
+  "Run ACTION on the pull request of the thread's environment.
+ACTION is `open', `copy', `ready', `draft' or `merge', as in the GUI's
+pull request menu."
+  (interactive
+   (let ((pull (or (bb-agent-thread--pull-request) (user-error "This thread has no pull request"))))
+     (list (intern (completing-read "Pull request: "
+                                    (mapcar #'symbol-name (bb-agent-thread--pull-request-actions pull))
+                                    nil t)))))
+  (let* ((pull (or (bb-agent-thread--pull-request) (user-error "This thread has no pull request")))
+         (buffer (current-buffer))
+         (url (alist-get 'url pull))
+         (environment (alist-get 'id (bb-agent-thread--environment)))
+         (number (alist-get 'number pull)))
+    (pcase action
+      ('open (browse-url url))
+      ('copy (kill-new url) (message "Copied %s" url))
+      ((or 'ready 'draft)
+       (when (y-or-n-p (format "%s PR #%s? " (if (eq action 'ready) "Mark ready" "Convert to draft") number))
+         (bb-agent--action (bb-agent--run "pull-request" (symbol-name action) environment)
+                           (lambda (_) (message "bb: PR #%s %s" number
+                                                (if (eq action 'ready) "is ready" "is a draft"))
+                             (bb-agent--refresh-now buffer)))))
+      ('merge
+       (let ((method (completing-read (format-prompt "Merge method" "merge") '("merge" "squash" "rebase") nil t nil nil "merge")))
+         (when (yes-or-no-p (format "Merge PR #%s with %s? " number method))
+           (bb-agent--action (bb-agent--run "pull-request" "merge" environment "--method" method)
+                             (lambda (_) (message "bb: PR #%s merged" number)))))))))
 
 (defun bb-agent-thread--insert-queue (queue)
   "Insert the queued messages QUEUE as a card with buttons, as the GUI does."
@@ -797,7 +871,8 @@ Killing the buffer closes the terminal on the server."
   "U" #'bb-agent-thread-unarchive
   "C" #'bb-agent-thread-compact
   "K" #'bb-agent-thread-clear
-  "G" #'bb-agent-thread-reload)
+  "G" #'bb-agent-thread-reload
+  "M" #'bb-agent-thread-pull-request)
 
 (define-derived-mode bb-agent-thread-mode special-mode "bb thread"
   "Major mode that shows a bb thread and follows it live.

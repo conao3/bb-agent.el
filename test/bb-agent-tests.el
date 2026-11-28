@@ -454,6 +454,17 @@
               (bb-agent-tests--render (bb-agent-tests--events)))
             (bb-agent-tests--render (bb-agent-tests--events)))))
 
+(cort-deftest bb-agent/pull-request-card
+  '((:equal (with-temp-buffer
+              (bb-agent-thread--insert-pull-request
+               '((number . 7) (state . "open") (isDraft . t) (title . "Fix the build")
+                 (checks . ((state . "passing") (totalCount . 3) (passedCount . 3)))
+                 (review . ((state . "none")))))
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "\n  PR #7 open (draft)  ·  checks 3/3 passing\n    Fix the build\n    [Open on GitHub] [Copy link] [Mark ready] [Merge] \n")
+    (:equal (bb-agent-thread--pull-request-actions '((state . "merged")))
+            '(open copy))))
+
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer
               (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))
