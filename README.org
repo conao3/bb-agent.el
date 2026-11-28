@@ -54,21 +54,22 @@ bb-agent.el follows the bb GUI's layout: a thread list as the sidebar, a thread 
 
 The mode line shows whether bb-agent.el follows the server (=live=) and how many threads wait.
 
-| Key        | Action                                         |
-|------------+------------------------------------------------|
-| =RET=, =o= | Open the thread (=o= in the other window)      |
-| =n=, =p=   | Next or previous thread                        |
-| =N=        | Next thread that waits for you                 |
-| =+=        | Start a new thread                             |
-| =a=        | Answer the thread's approval or question       |
-| =P=, =r=   | Pin or unpin; mark read or unread              |
-| =R=, =T=   | Rename; regenerate the title                   |
-| =D=, =X=   | Archive (or unarchive); delete                 |
-| =w=        | Copy the thread's link                         |
-| =s=, =/=   | Search threads                                 |
-| =A=        | Show or hide archived threads                  |
-| =O=, =S=   | Group by none, project or machine; change sort |
-| =TAB=      | Fold a group                                   |
+| Key        | Action                                       |
+|------------+----------------------------------------------|
+| =RET=, =o= | Open the thread (=o= in the other window)    |
+| =n=, =p=   | Next or previous thread                      |
+| =N=        | Next thread that waits for you               |
+| =+=        | Start a new thread                           |
+| =a=        | Answer the thread's approval or question     |
+| =P=, =r=   | Pin or unpin; mark read or unread            |
+| =R=, =T=   | Rename; regenerate the title                 |
+| =D=, =X=   | Archive (or unarchive); delete               |
+| =w=        | Copy the thread's link                       |
+| =s=, =/=   | Search threads                               |
+| =A=        | Show or hide archived threads                |
+| =O=        | Group by none, project or machine            |
+| =S=        | Choose the order; choose it again to reverse |
+| =TAB=      | Fold a group                                 |
 
 ** Thread buffer
 A thread buffer shows the conversation as the GUI's timeline: your messages, the agent's replies, and the work between them folded into one summary line, such as =Explored 3 files, ran 2 commands=.  It streams the agent's text and command output while a turn runs.  An approval, a plan or a question shows as a card with buttons; =RET= on a button answers it.  A queued message shows as a card with =[Send now]=, =[Steer now]= and =[Delete]=.
@@ -81,7 +82,7 @@ A thread buffer shows the conversation as the GUI's timeline: your messages, the
 | =c=            | Open the composer                           |
 | =a=            | Answer the pending approval or question     |
 | =s=, =r=       | Stop the turn; retry the last turn          |
-| =e=            | Edit your last message                      |
+| =e=            | Edit your last message in the composer      |
 | =f=            | Fork the thread at the item at point        |
 | =C=, =K=       | Compact; clear the context                  |
 | =d=            | Show the environment's diff                 |
@@ -112,6 +113,7 @@ The composer is a text buffer below the thread.  Its header line shows the model
 | =C-c C-e= | Choose the environment (new thread)              |
 | =C-c C-b= | Choose the base branch (new thread)              |
 | =C-c C-z= | Go back to the thread                            |
+| =C-c C-g= | Stop editing a message                           |
 
 * Customize
 - =bb-agent-cli-command=: the bb CLI (default =("bb")=).  If =bb= on your =PATH= is babashka, set this to the bb CLI's path.
