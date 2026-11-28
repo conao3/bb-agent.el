@@ -374,6 +374,16 @@ The GUI shows the same card above its composer."
     (insert " "))
   (insert "\n"))
 
+(defun bb-agent-thread--context-snapshot (output)
+  "Return the context snapshot in OUTPUT of `bb thread context'.
+Without a breakdown, the snapshot holds only the totals."
+  (let ((usage (alist-get 'usage output)))
+    (or (alist-get 'snapshot usage)
+        (when (alist-get 'usedTokens usage)
+          `((usedTokens . ,(alist-get 'usedTokens usage))
+            (contextWindowTokens . ,(alist-get 'modelContextWindow usage))
+            (estimated . ,(alist-get 'estimated usage)))))))
+
 (defun bb-agent-thread--insert-context (snapshot)
   "Insert the context window SNAPSHOT of `bb thread context' as the GUI's details."
   (let ((used (alist-get 'usedTokens snapshot))
@@ -422,7 +432,7 @@ The GUI shows the same card above its composer."
          (with-current-buffer buffer
            (let ((inhibit-read-only t))
              (erase-buffer)
-             (bb-agent-thread--insert-context (bb-agent-timeline--get output 'usage 'snapshot))
+             (bb-agent-thread--insert-context (bb-agent-thread--context-snapshot output))
              (goto-char (point-min)))
            (special-mode))
          (pop-to-buffer buffer))))))
@@ -616,7 +626,7 @@ pull request menu."
     (let ((context (condition-case nil
                        (vow-await (bb-agent--run-json "thread" "context" id))
                      (error nil))))
-      (let ((snapshot (bb-agent-timeline--get context 'usage 'snapshot)))
+      (let ((snapshot (bb-agent-thread--context-snapshot context)))
         (setq bb-agent-thread--context (cons (alist-get 'usedTokens snapshot)
                                              (alist-get 'contextWindowTokens snapshot)))))
     (force-mode-line-update)

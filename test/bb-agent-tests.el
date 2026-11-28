@@ -496,6 +496,9 @@
 
 (cort-deftest bb-agent/context-details
   '((:equal (bb-agent-thread--number 1234567) "1,234,567")
+    (:equal (bb-agent-thread--context-snapshot
+             '((usage . ((estimated . t) (modelContextWindow . 1000000) (usedTokens . 52972)))))
+            '((usedTokens . 52972) (contextWindowTokens . 1000000) (estimated . t)))
     (:equal (with-temp-buffer
               (bb-agent-thread--insert-context
                '((usedTokens . 103843) (contextWindowTokens . 1000000) (autoCompactAtTokens . 967000)

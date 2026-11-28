@@ -438,7 +438,6 @@ the prompt the GUI's Handoff writes: Continue from @thread:ID."
                 (list "--project" (alist-get 'projectId thread)
                       "--environment" (alist-get 'id environment)
                       "--provider" (or (bb-agent-compose--get :provider) (alist-get 'providerId thread)))
-                (when-let* ((host (alist-get 'hostId environment))) (list "--machine" host))
                 (when-let* ((section (alist-get 'sectionId thread))) (list "--section" section))
                 (when-let* ((parent (alist-get 'parentThreadId thread)))
                   (list "--parent-thread" parent
@@ -458,6 +457,8 @@ the prompt the GUI's Handoff writes: Continue from @thread:ID."
      (lambda (output)
        (when (buffer-live-p buffer)
          (with-current-buffer buffer (bb-agent-compose--sent)))
+       (when-let* ((window (get-buffer-window (bb-agent-thread-buffer source))))
+         (select-window window))
        (bb-agent-thread-open (or (alist-get 'id output) (alist-get 'id (alist-get 'thread output))))))))
 
 (defun bb-agent-compose-stop ()
