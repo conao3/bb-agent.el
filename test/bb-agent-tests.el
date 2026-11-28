@@ -405,7 +405,32 @@
                '(((id . "qmsg_1") (content . (((type . "text") (text . "Reply done"))))
                   (waitingOn . ((kind . "plugin") (reason . "6 of 6 running on host h"))))))
               (buffer-substring-no-properties (point-min) (point-max)))
-            "\n  Queued (1)\n    Reply done  — waiting: 6 of 6 running on host h\n    [Send now] [Steer now] [Delete] \n")))
+            "\n  Queued (1)\n    Reply done  — waiting: 6 of 6 running on host h\n    [Send now] [Steer now] [Delete] \n")
+    (:equal (with-temp-buffer
+              (bb-agent-thread--insert-queue
+               '(((id . "qmsg_2") (content . (((type . "text") (text . "Later"))))
+                  (sendAt . 5400000))))
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "\n  Queued (1)\n    Later  (scheduled for 01:30)\n    [Send now] [Steer now] [Delete] \n")))
+
+(cort-deftest bb-agent/compose-edit-and-cancel
+  '((:equal (with-temp-buffer
+              (bb-agent-compose-mode)
+              (bb-agent-compose-edit "First line\nSecond line")
+              (let ((editing (list (buffer-string) (bb-agent-compose--get :edit))))
+                (bb-agent-compose-cancel-edit)
+                (append editing (list (buffer-string) (bb-agent-compose--get :edit)))))
+            '("First line\nSecond line" t "" nil))))
+
+(cort-deftest bb-agent/anchor-between-items
+  '((:equal (with-temp-buffer
+              (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))
+              (bb-agent-thread--anchor-at 8))
+            (quote ("a" . 7)))
+    (:equal (with-temp-buffer
+              (insert "\n" (propertize "first\n" 'bb-agent-anchor "a"))
+              (bb-agent-thread--anchor-at 1))
+            nil)))
 
 (cort-deftest bb-agent/list
   '((:equal (bb-agent-tests--list) '(("thr_2" "thr_1") live t))))
