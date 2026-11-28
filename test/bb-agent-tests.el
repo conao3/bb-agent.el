@@ -198,6 +198,20 @@
                                                                    (input . ())))))
             (bb-agent-tests--render (list (bb-agent-tests--message 1 "creq_1" "First"))))))
 
+(cort-deftest bb-agent/timeline-operations
+  '((:equal (bb-agent-tests--render
+             (list (bb-agent-tests--event
+                    1 "system/operation"
+                    '((operation . "context_clear") (status . "completed") (operationId . "evt_1")
+                      (message . "New prompts won’t include messages above.")))))
+            "  Context cleared\n    New prompts won’t include messages above.\n")
+    (:equal (bb-agent-tests--render
+             (list (bb-agent-tests--event
+                    1 "system/operation"
+                    '((operation . "branch_switch") (status . "failed") (operationId . "evt_2")
+                      (message . "")))))
+            "  Branch switch failed\n")))
+
 (cort-deftest bb-agent/timeline-answered-question-and-plan
   '((:equal (bb-agent-tests--render (bb-agent-tests--answered-question))
             "  Answered Which color? — Blue\n")

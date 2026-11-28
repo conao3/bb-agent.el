@@ -37,6 +37,7 @@
 (declare-function bb-agent-thread-running-p "bb-agent-thread")
 (declare-function bb-agent-thread-open "bb-agent-thread")
 (declare-function bb-agent-thread-buffer "bb-agent-thread")
+(declare-function bb-agent-thread-show-latest "bb-agent-thread")
 
 (defcustom bb-agent-compose-followup 'queue
   "What sending to a working thread does, as the GUI's followup setting.
@@ -129,7 +130,8 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
                (or (car (rassoc permission bb-agent-compose-permission-modes)) permission))
              (when (bb-agent-compose--get :plan) (propertize "Plan" 'face 'warning))
              (when (bb-agent-compose--get :fast) "fast")
-             (when (bb-agent-compose--get :files) (format "%d attached" (length (bb-agent-compose--get :files))))
+             (when (bb-agent-compose--get :files)
+               (format "attached: %s" (mapconcat #'file-name-nondirectory (bb-agent-compose--get :files) ", ")))
              (when (bb-agent-compose--get :send-at) (format "send at %s" (bb-agent-compose--get :send-at)))
              (substitute-command-keys
               (cond (new "\\[bb-agent-compose-send] start")
@@ -338,6 +340,7 @@ the thread."
          (lambda (_)
            (when (buffer-live-p buffer)
              (with-current-buffer buffer (bb-agent-compose--sent)))
+           (bb-agent-thread-show-latest id)
            (message "bb: message edited")))))
      (t
       (let* ((id bb-agent-compose-thread-id)
@@ -353,6 +356,7 @@ the thread."
          (lambda (output)
            (when (buffer-live-p buffer)
              (with-current-buffer buffer (bb-agent-compose--sent)))
+           (bb-agent-thread-show-latest id)
            (message "bb: %s" (pcase (alist-get 'delivery output)
                                ("queued" "queued as the next turn")
                                (_ (if (equal mode "steer") "steered the running turn" "sent")))))))))))

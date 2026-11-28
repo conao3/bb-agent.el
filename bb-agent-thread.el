@@ -107,10 +107,24 @@
 ;;; Drawing
 
 (defun bb-agent-thread--anchor-at (position)
-  "Return (ANCHOR . OFFSET) for POSITION, the item and the offset in it."
-  (when-let* ((anchor (get-text-property position 'bb-agent-anchor)))
-    (let ((start (or (previous-single-property-change (1+ position) 'bb-agent-anchor) (point-min))))
-      (cons anchor (- position start)))))
+  "Return (ANCHOR . OFFSET) for POSITION, the item and the offset in it.
+Between items, the item before POSITION is the anchor."
+  (let ((at position))
+    (unless (get-text-property at 'bb-agent-anchor)
+      (let ((change (previous-single-property-change at 'bb-agent-anchor)))
+        (setq at (if change (max (point-min) (1- change)) (point-min)))))
+    (when-let* ((anchor (get-text-property at 'bb-agent-anchor)))
+      (let ((start (or (previous-single-property-change (1+ at) 'bb-agent-anchor) (point-min))))
+        (cons anchor (- position start))))))
+
+(defun bb-agent-thread-show-latest (thread-id)
+  "Move the windows on the thread buffer of THREAD-ID to its end."
+  (when-let* ((buffer (bb-agent-thread-buffer thread-id)))
+    (with-current-buffer buffer
+      (goto-char (point-max))
+      (dolist (window (get-buffer-window-list buffer nil t))
+        (set-window-point window (point-max))
+        (with-selected-window window (recenter -1))))))
 
 (defun bb-agent-thread--find-anchor (anchor)
   "Return the start of ANCHOR in the buffer, or nil."
@@ -722,8 +736,8 @@ or `branch_committed', as in the GUI's Diff tab."
   (setq-local revert-buffer-function (lambda (&rest _) (bb-agent-thread-reload)))
   (setq-local header-line-format '(:eval (bb-agent-thread--header)))
   (setq-local truncate-lines nil)
-  (setq-local word-wrap t)
-  (setq-local line-move-visual t)
+  (visual-line-mode 1)
+  (visual-wrap-prefix-mode 1)
   (add-hook 'kill-buffer-hook #'bb-agent-thread--kill nil t))
 
 (defun bb-agent-thread-compose ()

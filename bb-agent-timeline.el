@@ -71,7 +71,7 @@
   "Face of command output and other details.")
 
 (defface bb-agent-reasoning
-  '((t :inherit font-lock-comment-face :slant italic))
+  '((t :inherit shadow :slant italic))
   "Face of the text of a thought.")
 
 (defface bb-agent-turn
@@ -141,7 +141,8 @@ The item records the sequence number of the event being applied."
    (delq nil (mapcar (lambda (part)
                        (pcase (alist-get 'type part)
                          ("text" (alist-get 'text part))
-                         ("localImage" (format "[image: %s]" (alist-get 'path part)))
+                         ("localImage" (format "[image: %s]" (file-name-nondirectory (alist-get 'path part))))
+                         ("localFile" (format "[file: %s]" (file-name-nondirectory (alist-get 'path part))))
                          (_ nil)))
                      input))
    "\n"))
@@ -255,13 +256,23 @@ applying the same events twice keeps the timeline unchanged."
            (setf (bb-agent-item-data item) data
                  (bb-agent-item-status item) "completed")))
         ((or "thread/compacted" "thread/context/cleared")
-         (let ((item (bb-agent-timeline--item timeline (format "context:%s" seq) 'context time)))
-           (setf (bb-agent-item-data item) (list (cons 'type type))
-                 (bb-agent-item-status item) "completed")))
+         (unless (and (equal type "thread/compacted")
+                      (seq-some (lambda (item) (and (eq (bb-agent-item-kind item) 'contextCompaction)
+                                                    (equal (bb-agent-item-turn item) turn)))
+                                (bb-agent-timeline-items timeline)))
+           (let ((item (bb-agent-timeline--item timeline (format "context:%s" seq) 'context time)))
+             (setf (bb-agent-item-data item) (list (cons 'type type))
+                   (bb-agent-item-status item) "completed"))))
         ("system/operation"
          (let ((cutoff (bb-agent-timeline--get data 'metadata 'cutoffSequence)))
            (when (and (numberp cutoff) (equal (alist-get 'status data) "completed"))
-             (bb-agent-timeline--cut timeline cutoff))))
+             (bb-agent-timeline--cut timeline cutoff)))
+         (unless (member (alist-get 'operation data) '("edit_message" "plugin_interaction"))
+           (let ((item (bb-agent-timeline--item timeline
+                                                (format "operation:%s" (or (alist-get 'operationId data) seq))
+                                                'operation time)))
+             (setf (bb-agent-item-data item) data
+                   (bb-agent-item-status item) (alist-get 'status data)))))
         ("thread/name/updated"
          (setf (bb-agent-timeline-title timeline) (alist-get 'threadName data)))))
     timeline))
@@ -524,7 +535,8 @@ ANCHOR names the item that the line belongs to."
                                  (or (alist-get 'label data) "")))
             ('backgroundTask (format "Background %s: %s" (or (alist-get 'taskType data) "task")
                                      (or (alist-get 'description data) "")))
-            ('contextCompaction "Context compacted")
+            ('contextCompaction (or (bb-agent-timeline--label item)
+                                    (if running "Compacting context" "Compacted context")))
             ('interaction (format "%s: %s"
                                   (bb-agent-timeline--capitalize-first (bb-agent-timeline--resolution-text data))
                                   (car (split-string (bb-agent-timeline--interaction-title data) "\n"))))
@@ -799,6 +811,16 @@ ANCHOR names the item that the line belongs to."
     (put-text-property start (point) 'bb-agent-anchor key)
     (put-text-property start (point) 'bb-agent-item key)))
 
+(defun bb-agent-timeline--operation-title (data)
+  "Return the GUI's title of the thread operation DATA."
+  (let ((operation (or (alist-get 'operation data) ""))
+        (status (or (alist-get 'status data) "")))
+    (cond ((and (equal operation "context_clear") (equal status "completed")) "Context cleared")
+          ((equal operation "workspace_folders_missing") "Folders missing on this machine")
+          (t (format "%s %s" (bb-agent-timeline--capitalize-first
+                              (replace-regexp-in-string "_" " " operation))
+                     status)))))
+
 (defun bb-agent-timeline--insert-line (item)
   "Insert the one-line ITEM: errors, interruptions, context and turn ends."
   (let* ((data (bb-agent-item-data item))
@@ -810,9 +832,17 @@ ANCHOR names the item that the line belongs to."
          (bb-agent-timeline--insert-body detail 'bb-agent-failed)))
       ('interrupted
        (insert "  " (propertize (format "Interrupted (%s)" (or (alist-get 'reason data) "")) 'face 'bb-agent-failed) "\n"))
+      ('operation
+       (let ((title (bb-agent-timeline--operation-title data))
+             (detail (string-trim (or (alist-get 'message data) ""))))
+         (unless (save-excursion (forward-line -1) (looking-at-p "^$"))
+           (insert "\n"))
+         (insert "  " (propertize title 'face 'bb-agent-work) "\n")
+         (unless (or (string-empty-p detail) (equal detail title))
+           (insert "    " (propertize detail 'face 'shadow) "\n"))))
       ('context
        (insert "  " (propertize (if (equal (alist-get 'type data) "thread/compacted")
-                                    "Context compacted" "Context cleared")
+                                    "Compacted context" "Context cleared")
                                 'face 'bb-agent-work)
                "\n"))
       ('turn
