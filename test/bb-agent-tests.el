@@ -572,6 +572,23 @@
     (:equal (bb-agent-timeline--system-message-title '((systemMessageKind . "unlabeled")))
             "System Message")))
 
+(cort-deftest bb-agent/list-moves-one-row
+  '((:equal (with-temp-buffer
+              (insert (propertize "Pinned\n" 'bb-agent-group "Pinned"))
+              (dolist (id '("a" "b" "c" "d"))
+                (insert (propertize (format " row %s\n" id) 'bb-agent-thread id)))
+              (goto-char (point-min))
+              (forward-line 4)
+              (let ((seen (list (get-text-property (point) 'bb-agent-thread))))
+                (dotimes (_ 4)
+                  (bb-agent-list-previous)
+                  (push (get-text-property (point) 'bb-agent-thread) seen))
+                (dotimes (_ 4)
+                  (bb-agent-list-next)
+                  (push (get-text-property (point) 'bb-agent-thread) seen))
+                (nreverse seen)))
+            '("d" "c" "b" "a" "a" "b" "c" "d" "d"))))
+
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer
               (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))

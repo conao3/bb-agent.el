@@ -499,23 +499,25 @@ MODE defaults to `special-mode'."
                                      (cons group bb-agent-list--collapsed)))
     (bb-agent-list-redraw)))
 
+(defun bb-agent-list--move (direction)
+  "Move to the next row of a thread in DIRECTION, 1 or -1; return non-nil if moved."
+  (let ((found (save-excursion
+                 (let (found)
+                   (while (and (not found) (= 0 (forward-line direction)) (not (eobp)))
+                     (when (get-text-property (point) 'bb-agent-thread)
+                       (setq found (point))))
+                   found))))
+    (when found (goto-char found))))
+
 (defun bb-agent-list-next ()
   "Move to the next thread."
   (interactive)
-  (let ((next (next-single-property-change (line-end-position) 'bb-agent-thread)))
-    (while (and next (not (get-text-property next 'bb-agent-thread)))
-      (setq next (next-single-property-change next 'bb-agent-thread)))
-    (if next (goto-char next) (message "No more threads"))))
+  (unless (bb-agent-list--move 1) (message "No more threads")))
 
 (defun bb-agent-list-previous ()
   "Move to the previous thread."
   (interactive)
-  (let ((previous (previous-single-property-change (line-beginning-position) 'bb-agent-thread)))
-    (while (and previous (> previous (point-min)) (not (get-text-property (1- previous) 'bb-agent-thread)))
-      (setq previous (previous-single-property-change previous 'bb-agent-thread)))
-    (if (and previous (> previous (point-min)))
-        (progn (goto-char (1- previous)) (beginning-of-line))
-      (message "No earlier threads"))))
+  (unless (bb-agent-list--move -1) (message "No earlier threads")))
 
 (defun bb-agent-list--next-attention-from (position)
   "Return the start of the first row after POSITION that needs the user, or nil."
