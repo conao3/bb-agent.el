@@ -469,8 +469,13 @@ Choosing the current order again reverses it, as the GUI's menu does."
   (message "bb: sort by %s, %s" bb-agent-list-sort (if bb-agent-list--descending "descending" "ascending"))
   (bb-agent-list-redraw))
 
+(defun bb-agent-list--match-text (result)
+  "Return the first matched text of the search RESULT on one line."
+  (when-let* ((text (alist-get 'text (car (alist-get 'matches result)))))
+    (truncate-string-to-width (string-trim (replace-regexp-in-string "[ \t\n]+" " " text)) 90 nil nil "…")))
+
 (defun bb-agent-list-search (query)
-  "Search the threads and messages for QUERY and open a result."
+  "Search the threads and messages for QUERY and open a result at its match."
   (interactive (list (read-string "Search threads: ")))
   (let* ((output (vow-wait (bb-agent--run-json "thread" "search" query "--limit" "50")))
          (results (append (mapcar (lambda (result) (cons "" result))
@@ -479,13 +484,23 @@ Choosing the current order again reverses it, as the GUI's menu does."
                                   (bb-agent-timeline--get output 'archived 'results))))
          (choices (mapcar (lambda (entry)
                             (let ((thread (alist-get 'thread (cdr entry))))
-                              (cons (format "%s%s  [%s]" (bb-agent-list--title thread) (car entry)
+                              (list (format "%s%s  [%s]" (bb-agent-list--title thread) (car entry)
                                             (alist-get 'id thread))
-                                    (alist-get 'id thread))))
-                          results)))
+                                    (alist-get 'id thread)
+                                    (bb-agent-list--match-text (cdr entry))
+                                    (alist-get 'sourceSeq (car (alist-get 'matches (cdr entry)))))))
+                          results))
+         (completion-extra-properties
+          (list :annotation-function
+                (lambda (key)
+                  (when-let* ((text (nth 2 (assoc key choices))))
+                    (concat "  " (propertize text 'face 'completions-annotations)))))))
     (if (null choices)
         (message "bb: nothing matches %s" query)
-      (bb-agent-thread-open (cdr (assoc (completing-read "Open: " choices nil t) choices))))))
+      (let* ((choice (assoc (completing-read "Open: " choices nil t) choices))
+             (buffer (bb-agent-thread-open (nth 1 choice))))
+        (when (numberp (nth 3 choice))
+          (bb-agent-thread-goto-seq buffer (nth 3 choice)))))))
 
 (defvar-keymap bb-agent-list-mode-map
   :doc "Keymap of `bb-agent-list-mode'."

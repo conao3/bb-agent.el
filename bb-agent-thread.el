@@ -80,6 +80,25 @@
                 (equal (buffer-local-value 'bb-agent-thread-id buffer) thread-id))
               (buffer-list)))
 
+(defvar-local bb-agent-thread--goto-seq nil
+  "Event sequence number to move to once the thread has read that far.")
+
+(defun bb-agent-thread-goto-seq (buffer seq)
+  "Move the thread BUFFER to the item of the event SEQ, now or once it is read."
+  (with-current-buffer buffer
+    (setq bb-agent-thread--goto-seq seq)
+    (bb-agent-thread--schedule-redraw)))
+
+(defun bb-agent-thread--item-of-seq (seq)
+  "Return the id of the item that the event SEQ belongs to, or nil."
+  (when-let* ((item (seq-find (lambda (item)
+                                (and (numberp (bb-agent-item-created-seq item))
+                                     (<= (bb-agent-item-created-seq item) seq)
+                                     (numberp (bb-agent-item-seq item))
+                                     (<= seq (bb-agent-item-seq item))))
+                              (bb-agent-timeline-item-list bb-agent-thread--timeline))))
+    (bb-agent-item-id item)))
+
 (defvar-local bb-agent-thread--show-unread nil
   "Non-nil until the next redraw has scrolled to the NEW line.")
 
@@ -193,6 +212,16 @@ Between items, the item before POSITION is the anchor."
     (when (alist-get 'archivedAt (alist-get 'thread bb-agent-thread--meta))
       (insert "\n" (propertize "  This thread is archived.  Press U to unarchive it.\n" 'face 'shadow)))
     (bb-agent-thread--restore-places places)
+    (when (and bb-agent-thread--goto-seq bb-agent-thread--timeline
+               (>= (bb-agent-timeline-last-seq bb-agent-thread--timeline) bb-agent-thread--goto-seq))
+      (when-let* ((id (bb-agent-thread--item-of-seq bb-agent-thread--goto-seq))
+                  (position (bb-agent-thread--find-anchor id)))
+        (setq bb-agent-thread--show-unread nil)
+        (goto-char position)
+        (dolist (window (get-buffer-window-list (current-buffer) nil t))
+          (set-window-point window position)
+          (set-window-start window (save-excursion (goto-char position) (line-beginning-position)) t)))
+      (setq bb-agent-thread--goto-seq nil))
     (when bb-agent-thread--show-unread
       (when-let* ((position (bb-agent-thread--find-anchor 'unread)))
         (setq bb-agent-thread--show-unread nil)
