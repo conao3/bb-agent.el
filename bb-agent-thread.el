@@ -690,7 +690,8 @@ or `branch_committed', as in the GUI's Diff tab."
          (pop-to-buffer buffer))))))
 
 (defun bb-agent-thread-terminal ()
-  "Open a terminal of the thread's environment in `term-mode'."
+  "Open a terminal of the thread's environment in `term-mode'.
+Killing the buffer closes the terminal on the server."
   (interactive)
   (require 'term)
   (let ((id (bb-agent-thread--id)))
@@ -700,7 +701,11 @@ or `branch_committed', as in the GUI's Diff tab."
        (let* ((terminal (or (alist-get 'id output) (bb-agent-timeline--get output 'terminal 'id)))
               (buffer (apply #'make-term (format "bb terminal %s" terminal) (car bb-agent-cli-command) nil
                              (append (cdr bb-agent-cli-command) (list "terminal" "attach" terminal)))))
-         (with-current-buffer buffer (term-char-mode))
+         (with-current-buffer buffer
+           (term-char-mode)
+           (add-hook 'kill-buffer-hook
+                     (lambda () (bb-agent--action (bb-agent--run "terminal" "close" terminal) #'ignore))
+                     nil t))
          (pop-to-buffer buffer))))))
 
 
