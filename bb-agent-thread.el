@@ -273,6 +273,8 @@ Between items, the item before POSITION is the anchor."
            (list (concat " " (propertize (or (bb-agent-thread--title) "") 'face 'bold))
                  (cond (pending (propertize "waiting for you (a)" 'face 'bb-agent-attention))
                        (running (propertize "working (s: stop)" 'face 'bb-agent-running))
+                       ((equal (alist-get 'status thread) "active")
+                        (propertize "background work (s: stop)" 'face 'bb-agent-running))
                        (t (or (alist-get 'status thread) "")))
                  (alist-get 'providerId thread)
                  (when-let* ((branch (alist-get 'branchName environment))) (format "⎇ %s" branch))
