@@ -4,7 +4,7 @@
 
 #+html: <p align="center"><strong>Emacs frontend that follows and drives bb agent threads</strong></p>
 
-#+html: <p align="center"><a href="https://github.com/conao3/bb-agent.el/actions/workflows/ci.yml"><img src="https://github.com/conao3/bb-agent.el/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/bb-agent.el" alt="License: GPL-3.0"></a> <a href="bb-agent.el"><img src="https://img.shields.io/badge/Emacs-31.1%2B-7F5AB6" alt="Emacs 31.1+"></a> <a href="https://elispore.conao3.com/?q=repo:conao3/bb-agent.el"><img src="https://img.shields.io/badge/elispore-bb--agent.el-c96442" alt="Elispore"></a> <a href="https://github.com/conao3/bb-agent.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/bb-agent.el?style=flat" alt="GitHub stars"></a></p>
+#+html: <p align="center"><a href="https://github.com/conao3/bb-agent.el/releases/latest"><img src="https://img.shields.io/github/v/release/conao3/bb-agent.el" alt="Latest release"></a> <a href="https://github.com/conao3/bb-agent.el/actions/workflows/ci.yml"><img src="https://github.com/conao3/bb-agent.el/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/bb-agent.el" alt="License: GPL-3.0"></a> <a href="bb-agent.el"><img src="https://img.shields.io/badge/Emacs-31.1%2B-7F5AB6" alt="Emacs 31.1+"></a> <a href="https://elispore.conao3.com/?q=repo:conao3/bb-agent.el"><img src="https://img.shields.io/badge/elispore-bb--agent.el-c96442" alt="Elispore"></a> <a href="https://github.com/conao3/bb-agent.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/bb-agent.el?style=flat" alt="GitHub stars"></a></p>
 
 #+html: <p align="center"><a href="#install">Install</a> | <a href="#thread-list">Thread list</a> | <a href="#thread-buffer">Thread buffer</a> | <a href="#composer">Composer</a> | <a href="#customize">Customize</a> | <a href="#contribution">Contribution</a> | <a href="#license">License</a></p>
 
@@ -164,6 +164,12 @@ Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.
 #+end_src
 
 The tests run bb-agent.el against =test/fake-bb= and =test/fake-bb-events=, which return canned output and record their calls.
+
+To release, run the release workflow on master.  It bumps the version in =bb-agent.el= and =flake.nix=, tags =v<version>= and creates the GitHub Release.
+
+#+begin_src shell
+  gh workflow run release.yml --ref master -f version_bump=patch
+#+end_src
 
 * License
 #+begin_example

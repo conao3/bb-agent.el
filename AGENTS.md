@@ -16,6 +16,7 @@
 - `Makefile`: the deps (vow from GitHub), build, lint, test, and check targets.
 - `flake.nix`: the development shell (Emacs, GNU Make, keg), `nix run` (Emacs with the package and vow loaded), and `nix fmt`.
 - `.github/workflows/ci.yml`: runs `make check` on every Emacs version in the matrix.
+- `.github/workflows/release.yml`: on manual dispatch from master, bumps the `;; Version:` header of `bb-agent.el` and the version of `bb-agent` in `flake.nix`, runs `make check`, pushes the commit with the tag `v<version>`, and creates the GitHub Release. Release with `gh workflow run release.yml --ref master -f version_bump=patch`; never push tags by hand.
 
 ## Verification
 
