@@ -277,9 +277,17 @@ applying the same events twice keeps the timeline unchanged."
               contextCompaction warning planSteps)
   "Item kinds that are work between messages.")
 
+(defun bb-agent-timeline--settled-approval-p (item)
+  "Return non-nil when ITEM is an approval that was already answered."
+  (and (eq (bb-agent-item-kind item) 'interaction)
+       (equal (bb-agent-timeline--get (bb-agent-item-data item) 'payload 'kind) "approval")
+       (not (equal (bb-agent-item-status item) "pending"))))
+
 (defun bb-agent-timeline--work-p (item)
-  "Return non-nil when ITEM is work rather than a message or a card."
-  (memq (bb-agent-item-kind item) bb-agent-timeline--work-kinds))
+  "Return non-nil when ITEM is work rather than a message or a card.
+An approval that was answered counts as work, as the GUI folds it in."
+  (or (memq (bb-agent-item-kind item) bb-agent-timeline--work-kinds)
+      (bb-agent-timeline--settled-approval-p item)))
 
 (defun bb-agent-timeline--hidden-p (item)
   "Return non-nil when ITEM is not drawn, as the GUI suppresses it."
@@ -337,34 +345,45 @@ applying the same events twice keeps the timeline unchanged."
         (alist-get 'pending label)
       (alist-get 'completed label))))
 
+(defun bb-agent-timeline--plural (count word)
+  "Return COUNT and WORD, with WORD in the plural unless COUNT is 1."
+  (format "%d %s%s" count word (if (= count 1) "" "s")))
+
 (defun bb-agent-timeline-summary (items)
-  "Return the one-line summary of the work ITEMS, like the GUI's step summary."
-  (let ((counts nil))
+  "Return the one-line summary of the work ITEMS, in the GUI's words.
+Reads are explored files; edits count files by how they changed;
+thoughts and answered approvals are not counted."
+  (let ((explored 0) (created 0) (edited 0) (deleted 0) (searched 0)
+        (tools 0) (commands 0) (subagents 0) (thoughts 0))
     (dolist (item items)
-      (let ((key (pcase (bb-agent-item-kind item)
-                   ('commandExecution "command")
-                   ('fileRead "file read")
-                   ('fileChange "edit")
-                   ('reasoning "thought")
-                   ((or 'webSearch 'webFetch 'search) "search")
-                   ('delegation "subagent")
-                   (_ "tool"))))
-        (setf (alist-get key counts nil nil #'equal) (1+ (alist-get key counts 0 nil #'equal)))))
-    (let ((parts (mapcar (lambda (key)
-                           (let ((count (alist-get key counts 0 nil #'equal)))
-                             (when (> count 0)
-                               (pcase key
-                                 ("command" (format "ran %d command%s" count (if (= count 1) "" "s")))
-                                 ("file read" (format "read %d file%s" count (if (= count 1) "" "s")))
-                                 ("edit" (format "edited %d time%s" count (if (= count 1) "" "s")))
-                                 ("thought" (format "thought %d time%s" count (if (= count 1) "" "s")))
-                                 ("search" (format "searched %d time%s" count (if (= count 1) "" "s")))
-                                 ("subagent" (format "ran %d subagent%s" count (if (= count 1) "" "s")))
-                                 (_ (format "used %d tool%s" count (if (= count 1) "" "s")))))))
-                         '("thought" "command" "file read" "edit" "search" "tool" "subagent")))
-          (errors (cl-count-if #'bb-agent-timeline--failed-p items)))
-      (concat (bb-agent-timeline--capitalize-first (string-join (delq nil parts) ", "))
-              (if (> errors 0) (format ", %d error%s" errors (if (= errors 1) "" "s")) "")))))
+      (pcase (bb-agent-item-kind item)
+        ((or 'fileRead 'search) (cl-incf explored))
+        ('fileChange
+         (dolist (change (alist-get 'changes (bb-agent-item-data item)))
+           (pcase (alist-get 'kind change)
+             ("add" (cl-incf created))
+             ("delete" (cl-incf deleted))
+             (_ (cl-incf edited)))))
+        ((or 'webSearch 'webFetch) (cl-incf searched))
+        ('commandExecution (cl-incf commands))
+        ('delegation (cl-incf subagents))
+        ('reasoning (cl-incf thoughts))
+        ('interaction nil)
+        (_ (cl-incf tools))))
+    (let* ((parts (delq nil
+                        (list (when (> explored 0) (format "explored %s" (bb-agent-timeline--plural explored "file")))
+                              (when (> created 0) (format "created %s" (bb-agent-timeline--plural created "file")))
+                              (when (> edited 0) (format "edited %s" (bb-agent-timeline--plural edited "file")))
+                              (when (> deleted 0) (format "deleted %s" (bb-agent-timeline--plural deleted "file")))
+                              (when (> searched 0) (format "searched the web %s" (bb-agent-timeline--plural searched "time")))
+                              (when (> tools 0) (format "ran %s" (bb-agent-timeline--plural tools "tool")))
+                              (when (> commands 0) (format "ran %s" (bb-agent-timeline--plural commands "command")))
+                              (when (> subagents 0) (format "ran %s" (bb-agent-timeline--plural subagents "subagent"))))))
+           (errors (cl-count-if #'bb-agent-timeline--failed-p items))
+           (text (if parts (string-join parts ", ")
+                   (if (> thoughts 1) (format "thought %d times" thoughts) "thought"))))
+      (concat (bb-agent-timeline--capitalize-first text)
+              (if (> errors 0) (format "  %s" (bb-agent-timeline--plural errors "error")) "")))))
 
 (defun bb-agent-timeline--capitalize-first (string)
   "Return STRING with its first character in upper case."
@@ -478,6 +497,9 @@ ANCHOR names the item that the line belongs to."
             ('backgroundTask (format "Background %s: %s" (or (alist-get 'taskType data) "task")
                                      (or (alist-get 'description data) "")))
             ('contextCompaction "Context compacted")
+            ('interaction (format "%s: %s"
+                                  (bb-agent-timeline--capitalize-first (bb-agent-timeline--resolution-text data))
+                                  (car (split-string (bb-agent-timeline--interaction-title data) "\n"))))
             ('warning (format "Warning: %s" (car (split-string (or (alist-get 'summary data) "") "\n"))))
             (kind (format "%s" (or (bb-agent-timeline--label item) kind))))))
     (concat (string-trim title) (if failed "  ✗" ""))))
@@ -534,7 +556,7 @@ ANCHOR names the item that the line belongs to."
 
 (defun bb-agent-timeline--has-body-p (item)
   "Return non-nil when the work ITEM has details to open."
-  (not (memq (bb-agent-item-kind item) '(fileRead webSearch search contextCompaction))))
+  (not (memq (bb-agent-item-kind item) '(fileRead webSearch search contextCompaction interaction))))
 
 (defun bb-agent-timeline--json (value)
   "Return VALUE as indented JSON text."
@@ -584,7 +606,9 @@ ANCHOR names the item that the line belongs to."
   (let* ((data (bb-agent-item-data item))
          (initiator (alist-get 'initiator data))
          (key (bb-agent-item-id item))
-         (text (string-trim (or (bb-agent-item-text item) "")))
+         (raw (string-trim (or (bb-agent-item-text item) "")))
+         (plan (string-prefix-p "/plan " raw))
+         (text (if plan (substring raw (length "/plan ")) raw))
          (long (> (cl-count ?\n text) bb-agent-timeline-user-fold-lines))
          (start (point))
          (who (pcase initiator
@@ -594,8 +618,9 @@ ANCHOR names the item that the line belongs to."
                 (other other))))
     (insert "\n")
     (when (bb-agent-timeline--insert-header key (not long) 'bb-agent-user
-                                            (format "%s  %s%s" who
+                                            (format "%s  %s%s%s" who
                                                     (bb-agent-timeline--time (bb-agent-item-started-at item))
+                                                    (if plan "  [plan]" "")
                                                     (if (equal (bb-agent-timeline--get data 'target 'kind) "steer")
                                                         "  (steer)" "")))
       (let ((body-start (point)))
@@ -644,6 +669,21 @@ ANCHOR names the item that the line belongs to."
       (_ (if (equal (alist-get 'kind resolution) "user_answer") "answered"
            (or (alist-get 'status interaction) ""))))))
 
+(defun bb-agent-timeline--answer-labels (interaction)
+  "Return the labels the user chose or wrote in the answered INTERACTION."
+  (let ((answers (bb-agent-timeline--get interaction 'resolution 'answers))
+        (labels nil))
+    (dolist (question (bb-agent-timeline--get interaction 'payload 'questions))
+      (let ((answer (alist-get (intern (alist-get 'id question)) answers)))
+        (dolist (value (alist-get 'selected answer))
+          (push (or (alist-get 'label (seq-find (lambda (option) (equal (alist-get 'value option) value))
+                                                (alist-get 'options question)))
+                    value)
+                labels))
+        (when-let* ((text (alist-get 'text answer)))
+          (push text labels))))
+    (string-join (nreverse labels) ", ")))
+
 (defun bb-agent-timeline--insert-interaction (item)
   "Insert the interaction ITEM as a line, or as a card while it is pending."
   (let* ((interaction (bb-agent-item-data item))
@@ -652,11 +692,13 @@ ANCHOR names the item that the line belongs to."
          (title (bb-agent-timeline--interaction-title interaction))
          (start (point)))
     (if (not pending)
-        (insert "  " (propertize (format "%s: %s (%s)"
-                                         (if (equal (alist-get 'kind payload) "user_question")
-                                             "Question" "Approval")
-                                         (car (split-string title "\n"))
-                                         (bb-agent-timeline--resolution-text interaction))
+        (insert "  " (propertize (if (equal (alist-get 'kind payload) "user_question")
+                                     (format "Answered %s%s"
+                                             (truncate-string-to-width (car (split-string title "\n")) 90 nil nil "…")
+                                             (let ((answers (bb-agent-timeline--answer-labels interaction)))
+                                               (if answers (format " — %s" answers) "")))
+                                   (format "%s: %s" (bb-agent-timeline--capitalize-first (bb-agent-timeline--resolution-text interaction))
+                                           (car (split-string title "\n"))))
                                  'face 'bb-agent-work)
                 "\n")
       (insert "\n" (propertize (if (equal (alist-get 'kind payload) "user_question")

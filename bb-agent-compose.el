@@ -30,8 +30,10 @@
 ;;; Code:
 
 (require 'bb-agent-core)
+(require 'bb-agent-timeline)
 
 (defvar bb-agent-thread--meta)
+(defvar bb-agent-thread--timeline)
 (declare-function bb-agent-thread-running-p "bb-agent-thread")
 (declare-function bb-agent-thread-open "bb-agent-thread")
 (declare-function bb-agent-thread-buffer "bb-agent-thread")
@@ -75,6 +77,16 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
   (when-let* ((buffer (and bb-agent-compose-thread-id (bb-agent-thread-buffer bb-agent-compose-thread-id))))
     (buffer-local-value 'bb-agent-thread--meta buffer)))
 
+(defun bb-agent-compose--thread-execution ()
+  "Return the model, reasoning and permission mode of the thread's last turn."
+  (when-let* ((buffer (and bb-agent-compose-thread-id (bb-agent-thread-buffer bb-agent-compose-thread-id)))
+              (timeline (buffer-local-value 'bb-agent-thread--timeline buffer))
+              (item (seq-find (lambda (item)
+                                (and (eq (bb-agent-item-kind item) 'user)
+                                     (alist-get 'execution (bb-agent-item-data item))))
+                              (bb-agent-timeline-items timeline))))
+    (alist-get 'execution (bb-agent-item-data item))))
+
 (defun bb-agent-compose--provider ()
   "Return the provider id that the composer's message goes to."
   (or (bb-agent-compose--get :provider)
@@ -99,12 +111,19 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
                                    ('worktree "worktree") (_ "checkout"))))
              (when (bb-agent-compose--get :base-branch)
                (format "branch: %s" (bb-agent-compose--get :base-branch)))
-             (format "model: %s" (or (bb-agent-compose--get :model-name)
-                                     (bb-agent-compose--get :model)
-                                     (if new (or (bb-agent-compose--get :provider) "default") "thread's")))
-             (when (bb-agent-compose--get :reasoning) (format "reasoning: %s" (bb-agent-compose--get :reasoning)))
-             (when (bb-agent-compose--get :permission)
-               (car (rassoc (bb-agent-compose--get :permission) bb-agent-compose-permission-modes)))
+             (let ((execution (bb-agent-compose--thread-execution)))
+               (format "model: %s%s"
+                       (or (bb-agent-compose--get :model-name)
+                           (bb-agent-compose--get :model)
+                           (alist-get 'model execution)
+                           (if new (or (bb-agent-compose--get :provider) "default") "thread's"))
+                       (let ((reasoning (or (bb-agent-compose--get :reasoning)
+                                            (and (not (bb-agent-compose--get :model))
+                                                 (alist-get 'reasoningLevel execution)))))
+                         (if reasoning (format " %s" reasoning) ""))))
+             (when-let* ((permission (or (bb-agent-compose--get :permission)
+                                         (alist-get 'permissionMode (bb-agent-compose--thread-execution)))))
+               (or (car (rassoc permission bb-agent-compose-permission-modes)) permission))
              (when (bb-agent-compose--get :plan) (propertize "Plan" 'face 'warning))
              (when (bb-agent-compose--get :fast) "fast")
              (when (bb-agent-compose--get :files) (format "%d attached" (length (bb-agent-compose--get :files))))

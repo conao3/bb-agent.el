@@ -118,11 +118,11 @@
 
 (cort-deftest bb-agent/timeline-summary-folds-finished-work
   '((:equal (bb-agent-tests--render (bb-agent-tests--events))
-            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Thought 1 time, ran 1 command, edited 1 time, 1 error\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Edited 1 file, ran 1 command  1 error\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
 
 (cort-deftest bb-agent/timeline-group-opens-to-items
   '((:equal (bb-agent-tests--render (bb-agent-tests--events) '("group:i1" "i2"))
-            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▾ Thought 1 time, ran 1 command, edited 1 time, 1 error\n  ▸ Thought 3s\n  ▾ Ran make test  2s  exit 2  ✗\n    $ make test\n    FAIL\n    exit code 2\n  ▸ Edited /work/Makefile +1 −1\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▾ Edited 1 file, ran 1 command  1 error\n  ▸ Thought 3s\n  ▾ Ran make test  2s  exit 2  ✗\n    $ make test\n    FAIL\n    exit code 2\n  ▸ Edited /work/Makefile +1 −1\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
 
 (cort-deftest bb-agent/timeline-one-at-a-time-equals-batch
   '((:equal (bb-agent-tests--render-each (bb-agent-tests--events))
@@ -139,7 +139,7 @@
             "\n  ! Approval needed\n    Run curl -sI https://example.test\n    Fetch headers\n    [Allow once] [Allow for session] [Deny] \n")
     (:equal (bb-agent-tests--render (list (bb-agent-tests--approval-event 20 "pending")
                                           (bb-agent-tests--approval-event 21 "resolved")))
-            "  Approval: Run curl -sI https://example.test (approved for this session)\n")))
+            "  Approved for this session: Run curl -sI https://example.test\n")))
 
 (cort-deftest bb-agent/timeline-question-card
   '((:equal (bb-agent-tests--render
@@ -152,6 +152,30 @@
                                                                  (options . (((value . "v1") (label . "Red"))
                                                                              ((value . "v2") (label . "Blue")))))))))))))))
             "\n  ? Question\n    Which color?\n    1. Red\n    2. Blue\n    [Answer] \n")))
+
+
+(defun bb-agent-tests--answered-question ()
+  "Return the events of a question answered with its second option."
+  (let* ((options '(((value . "v1") (label . "Red")) ((value . "v2") (label . "Blue"))))
+         (question `((id . "q1") (prompt . "Which color?") (options . ,options)))
+         (payload `((kind . "user_question") (questions . (,question))))
+         (resolution '((kind . "user_answer") (answers . ((q1 . ((selected . ("v2")))))))))
+    (list (bb-agent-tests--event
+           30 "system/interaction/lifecycle"
+           `((interaction . ((id . "pint_2") (status . "resolved")
+                             (payload . ,payload) (resolution . ,resolution))))))))
+
+(defun bb-agent-tests--plan-message ()
+  "Return the event of a message sent in Plan mode."
+  (list (bb-agent-tests--event 1 "client/turn/requested"
+                               '((requestId . "creq_1") (initiator . "user")
+                                 (input . (((type . "text") (text . "/plan Make a plan"))))))))
+
+(cort-deftest bb-agent/timeline-answered-question-and-plan
+  '((:equal (bb-agent-tests--render (bb-agent-tests--answered-question))
+            "  Answered Which color? — Blue\n")
+    (:equal (bb-agent-tests--render (bb-agent-tests--plan-message))
+            "\n▾ You  00:00  [plan]\n  Make a plan\n")))
 
 
 ;;; Error messages
