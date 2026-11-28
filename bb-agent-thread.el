@@ -86,7 +86,8 @@
 (defun bb-agent-thread-goto-seq (buffer seq)
   "Move the thread BUFFER to the item of the event SEQ, now or once it is read."
   (with-current-buffer buffer
-    (setq bb-agent-thread--goto-seq seq)
+    (setq bb-agent-thread--goto-seq seq
+          bb-agent-thread--show-unread 'suppressed)
     (bb-agent-thread--schedule-redraw)))
 
 (defun bb-agent-thread--item-of-seq (seq)
@@ -221,13 +222,12 @@ Between items, the item before POSITION is the anchor."
                (>= (bb-agent-timeline-last-seq bb-agent-thread--timeline) bb-agent-thread--goto-seq))
       (when-let* ((id (bb-agent-thread--item-of-seq bb-agent-thread--goto-seq))
                   (position (bb-agent-thread--find-anchor id)))
-        (setq bb-agent-thread--show-unread nil)
         (goto-char position)
         (dolist (window (get-buffer-window-list (current-buffer) nil t))
           (set-window-point window position)
           (set-window-start window (save-excursion (goto-char position) (line-beginning-position)) t)))
       (setq bb-agent-thread--goto-seq nil))
-    (when bb-agent-thread--show-unread
+    (when (eq bb-agent-thread--show-unread t)
       (when-let* ((position (bb-agent-thread--find-anchor 'unread)))
         (setq bb-agent-thread--show-unread nil)
         (goto-char position)
@@ -1055,6 +1055,8 @@ With OTHER-WINDOW, show it in another window, as the GUI's split."
                         (bb-agent--refresh-now buffer)
                         (bb-agent-thread-redraw))
                       buffer))))
+    (with-current-buffer buffer
+      (setq bb-agent-thread--show-unread nil))
     (vow-catch
      (vow-then (bb-agent--run-json "thread" "show" thread-id)
                (lambda (meta)
@@ -1065,7 +1067,9 @@ With OTHER-WINDOW, show it in another window, as the GUI's split."
                      (with-current-buffer buffer
                        (setq bb-agent-timeline-unread-cutoff
                              (and (numberp read) (numberp attention) (< read attention) read)
-                             bb-agent-thread--show-unread bb-agent-timeline-unread-cutoff
+                             bb-agent-thread--show-unread (if (eq bb-agent-thread--show-unread 'suppressed)
+                                                              'suppressed
+                                                            (and bb-agent-timeline-unread-cutoff t))
                              bb-agent-thread--attention attention)
                        (bb-agent-thread--schedule-redraw))))
                  (when bb-agent-thread-mark-read
