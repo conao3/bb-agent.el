@@ -314,6 +314,8 @@
   `(let ((,dir (make-temp-file "bb-agent-tests-" t)))
      (unwind-protect
          (bb-agent-tests--call ,dir (lambda () ,@body))
+       (dolist (process (process-list))
+         (delete-process process))
        (delete-directory ,dir t))))
 
 (defun bb-agent-tests--list ()
