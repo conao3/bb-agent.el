@@ -528,6 +528,26 @@
 (cort-deftest bb-agent/list-marks
   '((:equal (bb-agent-tests--list-marked-pin) '(2 ("thread pin thr_1" "thread pin thr_2")))))
 
+(cort-deftest bb-agent/usage-and-updates
+  '((:equal (with-temp-buffer
+              (bb-agent-list--insert-usage
+               '((claude-code . ((status . "ok") (planLabel . "Max")
+                                 (windows . (((label . "Weekly limit") (usedPercent . 55)
+                                              (resetsAt . "2026-01-02T03:04:00.000Z"))))))
+                 (acp-cursor . ((status . "expired")))))
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "claude-code  Max\n  Weekly limit            55%  resets 2026-01-02 03:04\nacp-cursor  expired\n")
+    (:equal (with-temp-buffer
+              (bb-agent-list--insert-updates
+               '((app . ((currentVersion . "1.0.0") (latestVersion . "1.1.0") (updateAvailable . t)))
+                 (machines . (((host . ((name . "host-a")))
+                               (providerStatus . (((key . "codex")
+                                                   (value . ((displayName . "Codex") (installed . t)
+                                                             (currentVersion . "0.1") (latestVersion . "0.2")
+                                                             (needsUpdate . t)))))))))))
+              (buffer-substring-no-properties (point-min) (point-max)))
+            "bb  1.0.0  →  1.1.0 available (a: update bb)\n\nhost-a\n  Codex          0.1           →  0.2 (p: update CLIs)\n")))
+
 (cort-deftest bb-agent/anchor-between-items
   '((:equal (with-temp-buffer
               (insert (propertize "first\n" 'bb-agent-anchor "a") "\n\n" (propertize "second\n" 'bb-agent-anchor "b"))

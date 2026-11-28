@@ -272,11 +272,120 @@ KIND list is read again once for that id."
                               bb-agent-list--threads))
         (working (cl-count-if (lambda (thread) (eq (bb-agent-list--status thread) 'working))
                               bb-agent-list--threads)))
-    (format " [%s, %d threads, %d working, %d waiting]"
+    (format " [%s, %d threads, %d working, %d waiting%s]"
             (pcase bb-agent-list--events-state
               ('live "live") ('connecting "connecting") ('reconnecting "reconnecting")
               (other (format "%s" other)))
-            (length bb-agent-list--threads) working waiting)))
+            (length bb-agent-list--threads) working waiting
+            (if bb-agent-list--update-available
+                (format ", bb %s available (V)" bb-agent-list--update-available)
+              ""))))
+
+(defvar bb-agent-list--update-available nil
+  "The newer bb version that is available, or nil.")
+
+(defun bb-agent-list--check-updates ()
+  "Find whether a newer bb is available, for the mode line."
+  (vow-catch (vow-then (bb-agent--run-json "updates" "status")
+                       (lambda (status)
+                         (setq bb-agent-list--update-available
+                               (and (eq (bb-agent-timeline--get status 'app 'updateAvailable) t)
+                                    (bb-agent-timeline--get status 'app 'latestVersion)))
+                         (force-mode-line-update t)))
+             #'ignore))
+
+(defun bb-agent-list--show-buffer (name insert &optional mode)
+  "Show the read-only buffer NAME in MODE, filled by calling INSERT.
+MODE defaults to `special-mode'."
+  (let ((buffer (get-buffer-create name))
+        (mode (or mode #'special-mode)))
+    (with-current-buffer buffer
+      (unless (eq major-mode mode) (funcall mode))
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (funcall insert)
+        (goto-char (point-min))))
+    (pop-to-buffer buffer)
+    buffer))
+
+(defun bb-agent-list--insert-usage (usage)
+  "Insert the provider USAGE of `bb settings usage', as the GUI's Provider usage."
+  (dolist (entry usage)
+    (let ((data (cdr entry)))
+      (insert (propertize (format "%s" (car entry)) 'face 'bold)
+              (pcase (alist-get 'status data)
+                ("ok" (format "  %s" (or (alist-get 'planLabel data) "")))
+                (status (propertize (format "  %s" status) 'face 'shadow)))
+              "\n")
+      (dolist (window (alist-get 'windows data))
+        (insert (format "  %-22s %3d%%  resets %s\n"
+                        (or (alist-get 'label window) "")
+                        (or (alist-get 'usedPercent window) 0)
+                        (if-let* ((reset (alist-get 'resetsAt window)))
+                            (format-time-string "%Y-%m-%d %H:%M" (date-to-time reset))
+                          "?")))))))
+
+(defun bb-agent-usage ()
+  "Show how much of each provider's usage limits is used."
+  (interactive)
+  (bb-agent--action (bb-agent--run-json "settings" "usage")
+                    (lambda (usage)
+                      (bb-agent-list--show-buffer "*bb usage*"
+                                                  (lambda () (bb-agent-list--insert-usage usage))))))
+
+(defun bb-agent-list--insert-updates (status)
+  "Insert the update STATUS of `bb updates status'."
+  (let ((app (alist-get 'app status)))
+    (insert (propertize "bb" 'face 'bold)
+            (format "  %s" (or (alist-get 'currentVersion app) "?"))
+            (if (eq (alist-get 'updateAvailable app) t)
+                (propertize (format "  →  %s available (a: update bb)" (alist-get 'latestVersion app)) 'face 'warning)
+              "  up to date")
+            "\n"))
+  (dolist (machine (alist-get 'machines status))
+    (insert "\n" (propertize (format "%s" (bb-agent-timeline--get machine 'host 'name)) 'face 'bold) "\n")
+    (dolist (entry (alist-get 'providerStatus machine))
+      (let ((value (alist-get 'value entry)))
+        (insert (format "  %-14s %-12s%s\n"
+                        (or (alist-get 'displayName value) (alist-get 'key entry))
+                        (or (alist-get 'currentVersion value) (if (eq (alist-get 'installed value) t) "?" "not installed"))
+                        (if (eq (alist-get 'needsUpdate value) t)
+                            (propertize (format "  →  %s (p: update CLIs)" (or (alist-get 'latestVersion value) "")) 'face 'warning)
+                          "")))))))
+
+(defvar-keymap bb-agent-updates-mode-map
+  :doc "Keymap of `bb-agent-updates-mode'."
+  :parent special-mode-map
+  "a" #'bb-agent-updates-apply-app
+  "p" #'bb-agent-updates-apply-providers
+  "g" #'bb-agent-updates)
+
+(define-derived-mode bb-agent-updates-mode special-mode "bb updates"
+  "Major mode that shows the update status of bb and the provider CLIs.
+\\{bb-agent-updates-mode-map}")
+
+(defun bb-agent-updates ()
+  "Show whether bb and the provider CLIs on each machine have updates."
+  (interactive)
+  (bb-agent--action (bb-agent--run-json "updates" "status")
+                    (lambda (status)
+                      (bb-agent-list--show-buffer "*bb updates*"
+                                                  (lambda () (bb-agent-list--insert-updates status))
+                                                  #'bb-agent-updates-mode))))
+
+(defun bb-agent-updates-apply-app ()
+  "Download the available bb update and restart bb into it."
+  (interactive)
+  (when (yes-or-no-p "Update bb and restart it now? ")
+    (bb-agent--action (bb-agent--run "updates" "app" "apply")
+                      (lambda (_) (message "bb: updating bb")))))
+
+(defun bb-agent-updates-apply-providers ()
+  "Install or update every provider CLI that has an update."
+  (interactive)
+  (when (yes-or-no-p "Update the provider CLIs on every machine? ")
+    (bb-agent--action (bb-agent--run "updates" "apply")
+                      (lambda (_) (message "bb: updating the provider CLIs")))))
 
 
 ;;; Following changes
@@ -679,7 +788,9 @@ Choosing the current order again reverses it, as the GUI's menu does."
   "u" #'bb-agent-list-unmark
   "U" #'bb-agent-list-unmark-all
   ">" #'bb-agent-list-move-to-section
-  "<" #'bb-agent-list-set-parent)
+  "<" #'bb-agent-list-set-parent
+  "$" #'bb-agent-usage
+  "V" #'bb-agent-updates)
 
 (define-derived-mode bb-agent-list-mode special-mode "bb threads"
   "Major mode that lists bb threads and follows their changes.
@@ -698,6 +809,7 @@ Choosing the current order again reverses it, as the GUI's menu does."
         (bb-agent-list-mode)))
     (bb-agent-list-events-start)
     (bb-agent--refresh-now buffer)
+    (bb-agent-list--check-updates)
     (pop-to-buffer-same-window buffer)
     buffer))
 
