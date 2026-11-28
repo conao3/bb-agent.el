@@ -433,13 +433,19 @@
   (message "bb: group by %s" bb-agent-list-group-by)
   (bb-agent-list-redraw))
 
-(defun bb-agent-list-cycle-sort ()
-  "Sort the threads by update time, creation time or title; repeat to reverse."
-  (interactive)
-  (if (eq last-command this-command)
+(defun bb-agent-list-choose-sort (sort)
+  "Sort the threads by SORT: `updated', `created' or `title'.
+Choosing the current order again reverses it, as the GUI's menu does."
+  (interactive
+   (list (bb-agent--read-choice "Sort by"
+                                '(("updated" updated "Updated at")
+                                  ("created" created "Created at")
+                                  ("title" title "Alphabetical"))
+                                (symbol-name bb-agent-list-sort))))
+  (if (eq sort bb-agent-list-sort)
       (setq bb-agent-list--descending (not bb-agent-list--descending))
-    (setq bb-agent-list-sort (pcase bb-agent-list-sort ('updated 'created) ('created 'title) (_ 'updated))
-          bb-agent-list--descending (not (eq bb-agent-list-sort 'title))))
+    (setq bb-agent-list-sort sort
+          bb-agent-list--descending (not (eq sort 'title))))
   (message "bb: sort by %s, %s" bb-agent-list-sort (if bb-agent-list--descending "descending" "ascending"))
   (bb-agent-list-redraw))
 
@@ -483,7 +489,7 @@
   "/" #'bb-agent-list-search
   "A" #'bb-agent-list-toggle-archived
   "O" #'bb-agent-list-cycle-group
-  "S" #'bb-agent-list-cycle-sort)
+  "S" #'bb-agent-list-choose-sort)
 
 (define-derived-mode bb-agent-list-mode special-mode "bb threads"
   "Major mode that lists bb threads and follows their changes.

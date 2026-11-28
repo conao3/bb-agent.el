@@ -269,9 +269,9 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
     (mapcar (lambda (entry) (alist-get 'path entry)) (alist-get 'paths output))))
 
 (defun bb-agent-compose--commands ()
-  "Return the slash commands of the composer's thread."
+  "Return the slash commands of the composer's thread as (NAME . DESCRIPTION)."
   (when bb-agent-compose-thread-id
-    (mapcar (lambda (command) (alist-get 'name command))
+    (mapcar (lambda (command) (cons (alist-get 'name command) (alist-get 'description command)))
             (alist-get 'commands (bb-agent--cached-json "thread" "commands" bb-agent-compose-thread-id)))))
 
 (defun bb-agent-compose-completion-at-point ()
@@ -286,7 +286,14 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
    ((save-excursion (re-search-backward "\\`/\\([^ \t\n]*\\)\\=" nil t))
     (let ((start (match-beginning 1))
           (end (point)))
-      (list start end (bb-agent-compose--commands) :exclusive 'no)))))
+      (let ((commands (bb-agent-compose--commands)))
+        (list start end commands
+              :exclusive 'no
+              :annotation-function
+              (lambda (name)
+                (when-let* ((description (cdr (assoc name commands))))
+                  (concat "  " (propertize (car (split-string description "\n"))
+                                           'face 'completions-annotations))))))))))
 
 
 ;;; Sending
@@ -478,7 +485,7 @@ again from there."
 (define-derived-mode bb-agent-compose-mode text-mode "bb compose"
   "Major mode of the bb composer.
 \\{bb-agent-compose-mode-map}"
-  (setq-local header-line-format '(:eval (bb-agent-compose--header)))
+  (setq-local header-line-format '(:eval (string-replace "%" "%%" (bb-agent-compose--header))))
   (add-hook 'completion-at-point-functions #'bb-agent-compose-completion-at-point nil t))
 
 (defun bb-agent-compose--find (thread-id)

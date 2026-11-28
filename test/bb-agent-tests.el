@@ -118,11 +118,27 @@
 
 (cort-deftest bb-agent/timeline-summary-folds-finished-work
   '((:equal (bb-agent-tests--render (bb-agent-tests--events))
-            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Edited 1 file, ran 1 command  1 error\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Ran 1 command, edited 1 file  1 error\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
+
+(defun bb-agent-tests--work-item (kind &rest data)
+  "Return a finished work item of KIND with the alist DATA."
+  (bb-agent-item--create :id (format "%s" kind) :kind kind :status "completed" :data data))
+
+(cort-deftest bb-agent/timeline-summary-words
+  '((:equal (bb-agent-timeline-summary
+             (list (bb-agent-tests--work-item 'fileChange '(changes . (((path . "a") (kind . "add")))))
+                   (bb-agent-tests--work-item 'fileChange '(changes . (((path . "b") (kind . "update")))))))
+            "Edited 2 files")
+    (:equal (bb-agent-timeline-summary
+             (list (bb-agent-tests--work-item 'webSearch) (bb-agent-tests--work-item 'webFetch)
+                   (bb-agent-tests--work-item 'fileRead '(path . "a"))))
+            "Researched 1 search query, 1 web page, explored 1 file")
+    (:equal (bb-agent-timeline-summary (list (bb-agent-tests--work-item 'reasoning)))
+            "Worked")))
 
 (cort-deftest bb-agent/timeline-group-opens-to-items
   '((:equal (bb-agent-tests--render (bb-agent-tests--events) '("group:i1" "i2"))
-            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▾ Edited 1 file, ran 1 command  1 error\n  ▸ Thought 3s\n  ▾ Ran make test  2s  exit 2  ✗\n    $ make test\n    FAIL\n    exit code 2\n  ▸ Edited /work/Makefile +1 −1\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
+            "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▾ Ran 1 command, edited 1 file  1 error\n  ▸ Thought 3s\n  ▾ Ran make test  2s  exit 2  ✗\n    $ make test\n    FAIL\n    exit code 2\n  ▸ Edited /work/Makefile +1 −1\n\nFixed the Makefile.\n\n  — Worked for 13s —\n")))
 
 (cort-deftest bb-agent/timeline-one-at-a-time-equals-batch
   '((:equal (bb-agent-tests--render-each (bb-agent-tests--events))

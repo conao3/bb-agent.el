@@ -388,41 +388,85 @@ An approval that was answered counts as work, as the GUI folds it in."
   "Return COUNT and WORD, with WORD in the plural unless COUNT is 1."
   (format "%d %s%s" count word (if (= count 1) "" "s")))
 
+(defun bb-agent-timeline--category (item)
+  "Return the GUI's summary category of the work ITEM, or nil."
+  (pcase (bb-agent-item-kind item)
+    ((or 'fileRead 'search) 'exploration)
+    ('commandExecution 'commands)
+    ('fileChange 'fileChanges)
+    ((or 'webSearch 'webFetch) 'webResearch)
+    ('imageGeneration 'imageGenerations)
+    ('imageView 'imageViews)
+    ('delegation 'delegations)
+    ('planSteps 'planUpdates)
+    ('toolCall 'tools)))
+
+(defun bb-agent-timeline--file-changes-phrase (items)
+  "Return the GUI's phrase for the file changes in ITEMS."
+  (let ((counts (list (list "add" "Created" 0) (list "delete" "Deleted" 0)
+                      (list "update" "Edited" 0) (list "rename" "Renamed" 0))))
+    (dolist (item items)
+      (when (eq (bb-agent-item-kind item) 'fileChange)
+        (dolist (change (alist-get 'changes (bb-agent-item-data item)))
+          (let ((entry (or (assoc (alist-get 'kind change) counts) (assoc "update" counts))))
+            (cl-incf (nth 2 entry))))))
+    (let ((present (seq-filter (lambda (entry) (> (nth 2 entry) 0)) counts)))
+      (pcase (length present)
+        (0 nil)
+        (1 (format "%s %s" (nth 1 (car present)) (bb-agent-timeline--plural (nth 2 (car present)) "file")))
+        (_ (format "Edited %s" (bb-agent-timeline--plural (apply #'+ (mapcar (lambda (entry) (nth 2 entry)) present))
+                                                          "file")))))))
+
 (defun bb-agent-timeline-summary (items)
   "Return the one-line summary of the work ITEMS, in the GUI's words.
-Reads are explored files; edits count files by how they changed;
-thoughts and answered approvals are not counted."
-  (let ((explored 0) (created 0) (edited 0) (deleted 0) (searched 0)
-        (tools 0) (commands 0) (subagents 0) (thoughts 0))
+Each kind of work gives one phrase, in the order the kinds first
+appear; thoughts and answers are not counted."
+  (let ((categories nil))
     (dolist (item items)
-      (pcase (bb-agent-item-kind item)
-        ((or 'fileRead 'search) (cl-incf explored))
-        ('fileChange
-         (dolist (change (alist-get 'changes (bb-agent-item-data item)))
-           (pcase (alist-get 'kind change)
-             ("add" (cl-incf created))
-             ("delete" (cl-incf deleted))
-             (_ (cl-incf edited)))))
-        ((or 'webSearch 'webFetch) (cl-incf searched))
-        ('commandExecution (cl-incf commands))
-        ('delegation (cl-incf subagents))
-        ('reasoning (cl-incf thoughts))
-        ('interaction nil)
-        (_ (cl-incf tools))))
-    (let* ((parts (delq nil
-                        (list (when (> explored 0) (format "explored %s" (bb-agent-timeline--plural explored "file")))
-                              (when (> created 0) (format "created %s" (bb-agent-timeline--plural created "file")))
-                              (when (> edited 0) (format "edited %s" (bb-agent-timeline--plural edited "file")))
-                              (when (> deleted 0) (format "deleted %s" (bb-agent-timeline--plural deleted "file")))
-                              (when (> searched 0) (format "searched the web %s" (bb-agent-timeline--plural searched "time")))
-                              (when (> tools 0) (format "ran %s" (bb-agent-timeline--plural tools "tool")))
-                              (when (> commands 0) (format "ran %s" (bb-agent-timeline--plural commands "command")))
-                              (when (> subagents 0) (format "ran %s" (bb-agent-timeline--plural subagents "subagent"))))))
-           (errors (cl-count-if #'bb-agent-timeline--failed-p items))
-           (text (if parts (string-join parts ", ")
-                   (if (> thoughts 1) (format "thought %d times" thoughts) "thought"))))
-      (concat (bb-agent-timeline--capitalize-first text)
-              (if (> errors 0) (format "  %s" (bb-agent-timeline--plural errors "error")) "")))))
+      (when-let* ((category (bb-agent-timeline--category item)))
+        (unless (memq category categories)
+          (push category categories))))
+    (cl-flet ((count (&rest kinds) (cl-count-if (lambda (item) (memq (bb-agent-item-kind item) kinds)) items)))
+      (let* ((phrases
+              (delq nil
+                    (mapcar
+                     (lambda (category)
+                       (pcase category
+                         ('exploration
+                          (let* ((files (length (delete-dups
+                                                 (mapcar (lambda (item) (or (alist-get 'path (bb-agent-item-data item))
+                                                                            (bb-agent-item-id item)))
+                                                         (seq-filter (lambda (item) (eq (bb-agent-item-kind item) 'fileRead))
+                                                                     items)))))
+                                 (searches (count 'search))
+                                 (parts (delq nil (list (when (> files 0) (bb-agent-timeline--plural files "file"))
+                                                        (when (> searches 0)
+                                                          (format "%d search%s" searches (if (= searches 1) "" "es")))))))
+                            (when parts (format "Explored %s" (string-join parts ", ")))))
+                         ('commands (format "Ran %s" (bb-agent-timeline--plural (count 'commandExecution) "command")))
+                         ('fileChanges (bb-agent-timeline--file-changes-phrase items))
+                         ('webResearch
+                          (let ((queries (count 'webSearch)) (pages (count 'webFetch)))
+                            (format "Researched %s"
+                                    (string-join (delq nil (list (when (> queries 0)
+                                                                   (format "%d search quer%s" queries (if (= queries 1) "y" "ies")))
+                                                                 (when (> pages 0) (bb-agent-timeline--plural pages "web page"))))
+                                                 ", "))))
+                         ('imageGenerations (format "Generated %s" (bb-agent-timeline--plural (count 'imageGeneration) "image")))
+                         ('imageViews (format "Viewed %s" (bb-agent-timeline--plural (count 'imageView) "image")))
+                         ('delegations (format "Ran %s" (bb-agent-timeline--plural (count 'delegation) "subagent")))
+                         ('planUpdates (format "Updated plan %s" (bb-agent-timeline--plural (count 'planSteps) "time")))
+                         ('tools (format "Ran %s" (bb-agent-timeline--plural (count 'toolCall) "tool")))))
+                     (nreverse categories))))
+             (errors (cl-count-if #'bb-agent-timeline--failed-p items))
+             (text (if phrases
+                       (string-join (cons (car phrases)
+                                          (mapcar (lambda (phrase)
+                                                    (concat (downcase (substring phrase 0 1)) (substring phrase 1)))
+                                                  (cdr phrases)))
+                                    ", ")
+                     "Worked")))
+        (concat text (if (> errors 0) (format "  %s" (bb-agent-timeline--plural errors "error")) ""))))))
 
 (defun bb-agent-timeline--capitalize-first (string)
   "Return STRING with its first character in upper case."
