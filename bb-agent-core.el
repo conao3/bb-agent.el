@@ -98,7 +98,9 @@ as `Type', `Entity', `Id', `Changes' and `Metadata'."
      (format "%s exited with %s: %s"
              (string-join (seq-take command 3) " ")
              code
-             (string-trim (car (last (split-string (string-trim (or stderr "")) "\n"))))))
+             (let ((lines (split-string (string-trim (or stderr "")) "\n" t)))
+               (string-trim (or (seq-find (lambda (line) (string-prefix-p "Error:" line)) lines)
+                                (car lines) "")))))
     (`(,symbol . ,data) (error-message-string (cons symbol data)))
     (_ (format "%S" reason))))
 
@@ -232,6 +234,23 @@ it could not start."
         (setq bb-agent--refresh-timer
               (run-with-timer (or delay bb-agent-refresh-delay) nil
                               #'bb-agent--refresh-now buffer))))))
+
+
+;;; Reading choices
+
+(defun bb-agent--read-choice (prompt choices &optional default)
+  "Read one of CHOICES with PROMPT and return its value.
+CHOICES is a list of (KEY VALUE NOTE): KEY is what the user types, so
+it holds no spaces, and NOTE describes it beside the candidate.
+DEFAULT is the key offered first."
+  (let* ((completion-extra-properties
+          (list :annotation-function
+                (lambda (key)
+                  (when-let* ((note (nth 2 (assoc key choices))))
+                    (concat "  " (propertize note 'face 'completions-annotations))))))
+         (key (completing-read (format-prompt prompt default) (mapcar #'car choices)
+                               nil t nil nil default)))
+    (nth 1 (assoc key choices))))
 
 
 ;;; Caches

@@ -154,6 +154,17 @@
             "\n  ? Question\n    Which color?\n    1. Red\n    2. Blue\n    [Answer] \n")))
 
 
+;;; Error messages
+
+(cort-deftest bb-agent/error-message
+  '((:equal (bb-agent--error-message
+             '(vow-process-failed ("bb" "thread" "spawn" "--json") exit 1
+                                  "Error: required option --project\nList project IDs.\nUsage: bb thread spawn"))
+            "bb thread spawn exited with 1: Error: required option --project")
+    (:equal (bb-agent--error-message '(vow-process-failed ("bb" "thread" "stop") exit 1 "timed out\n"))
+            "bb thread stop exited with 1: timed out")))
+
+
 ;;; Thread list status
 
 (cort-deftest bb-agent/list-status-priority

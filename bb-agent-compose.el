@@ -92,7 +92,7 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
              (when new
                (format "project: %s" (if (bb-agent-compose--get :project)
                                          (bb-agent--name-of (bb-agent-compose--get :project) (bb-agent--projects))
-                                       "none")))
+                                       "choose with C-c C-o")))
              (when new (format "machine: %s" (bb-agent--short-machine (bb-agent-compose--get :machine))))
              (when (and new (bb-agent-compose--get :project))
                (format "env: %s" (pcase (bb-agent-compose--get :environment)
@@ -121,18 +121,21 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
   (interactive)
   (let* ((new (null bb-agent-compose-thread-id))
          (provider (if new
-                       (let ((providers (mapcar (lambda (provider)
-                                                  (cons (or (alist-get 'name provider) (alist-get 'id provider))
-                                                        (alist-get 'id provider)))
-                                                (bb-agent--providers))))
-                         (cdr (assoc (completing-read "Provider: " providers nil t) providers)))
+                       (bb-agent--read-choice
+                        "Provider"
+                        (mapcar (lambda (provider)
+                                  (list (alist-get 'id provider) (alist-get 'id provider)
+                                        (alist-get 'name provider)))
+                                (bb-agent--providers)))
                      (or (bb-agent-compose--provider) (user-error "The thread's provider is not known yet"))))
-         (models (mapcar (lambda (model)
-                           (cons (format "%s (%s)" (or (alist-get 'displayName model) (alist-get 'id model))
-                                         (alist-get 'id model))
-                                 model))
-                         (bb-agent--provider-models provider)))
-         (model (cdr (assoc (completing-read "Model: " models nil t) models))))
+         (model (bb-agent--read-choice
+                 "Model"
+                 (mapcar (lambda (model)
+                           (list (alist-get 'id model) model
+                                 (string-join (delq nil (list (alist-get 'displayName model)
+                                                              (alist-get 'description model)))
+                                              " — ")))
+                         (bb-agent--provider-models provider)))))
     (bb-agent-compose--set :provider (if new provider (bb-agent-compose--get :provider)))
     (bb-agent-compose--set :model (alist-get 'id model))
     (bb-agent-compose--set :model-name (alist-get 'displayName model))
@@ -143,16 +146,25 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
   (interactive)
   (let* ((provider (or (bb-agent-compose--provider) (user-error "Choose a model first")))
          (levels (alist-get 'reasoningLevels (seq-find (lambda (item) (equal (alist-get 'id item) provider))
-                                                       (bb-agent--providers))))
-         (choices (cons '("Default" . nil)
-                        (mapcar (lambda (level) (cons (alist-get 'label level) (alist-get 'id level))) levels))))
-    (bb-agent-compose--set :reasoning (cdr (assoc (completing-read "Reasoning: " choices nil t) choices)))))
+                                                       (bb-agent--providers)))))
+    (bb-agent-compose--set :reasoning
+                           (bb-agent--read-choice
+                            "Reasoning"
+                            (cons '("default" nil "the model's default")
+                                  (mapcar (lambda (level)
+                                            (list (alist-get 'id level) (alist-get 'id level)
+                                                  (alist-get 'label level)))
+                                          levels))))))
 
 (defun bb-agent-compose-choose-permission ()
   "Choose the permission mode of the message."
   (interactive)
-  (let ((choices (cons '("Thread's default" . nil) bb-agent-compose-permission-modes)))
-    (bb-agent-compose--set :permission (cdr (assoc (completing-read "Permission mode: " choices nil t) choices)))))
+  (bb-agent-compose--set :permission
+                         (bb-agent--read-choice
+                          "Permission mode"
+                          (cons '("default" nil "the thread's mode")
+                                (mapcar (lambda (mode) (list (cdr mode) (cdr mode) (car mode)))
+                                        bb-agent-compose-permission-modes)))))
 
 (defun bb-agent-compose-toggle-plan ()
   "Toggle sending the message in Plan mode."
@@ -182,10 +194,11 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
 (defun bb-agent-compose-choose-project ()
   "Choose the project of the new thread."
   (interactive)
-  (let* ((projects (cons '("No project" . nil)
-                         (mapcar (lambda (project) (cons (alist-get 'name project) (alist-get 'id project)))
-                                 (bb-agent--projects))))
-         (project (cdr (assoc (completing-read "Project: " projects nil t) projects))))
+  (let ((project (bb-agent--read-choice
+                  "Project"
+                  (mapcar (lambda (project)
+                            (list (alist-get 'name project) (alist-get 'id project) (alist-get 'root project)))
+                          (bb-agent--projects)))))
     (bb-agent-compose--set :project project)
     (bb-agent-compose--set :base-branch nil)))
 
@@ -199,8 +212,11 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
 (defun bb-agent-compose-choose-environment ()
   "Choose where the new thread works: the project checkout or a new worktree."
   (interactive)
-  (let ((choices '(("Project checkout" . checkout) ("Worktree" . worktree))))
-    (bb-agent-compose--set :environment (cdr (assoc (completing-read "Environment: " choices nil t) choices)))))
+  (bb-agent-compose--set :environment
+                         (bb-agent--read-choice
+                          "Environment"
+                          '(("checkout" checkout "work in the project's checkout on the machine")
+                            ("worktree" worktree "work in a new git worktree")))))
 
 (defun bb-agent-compose-choose-branch (branch)
   "Start the new thread from BRANCH; empty means the current branch."
@@ -305,7 +321,8 @@ the thread."
 (defun bb-agent-compose--spawn (text)
   "Start a new thread with the prompt TEXT from the composer's choices."
   (let* ((buffer (current-buffer))
-         (project (bb-agent-compose--get :project))
+         (project (or (bb-agent-compose--get :project)
+                      (progn (bb-agent-compose-choose-project) (bb-agent-compose--get :project))))
          (machine (or (bb-agent-compose--get :machine) (user-error "Choose a machine (C-c C-h)")))
          (args (append
                 (when project (list "--project" project))

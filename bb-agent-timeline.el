@@ -694,7 +694,10 @@ ANCHOR names the item that the line belongs to."
   "Return the buttons of the pending INTERACTION as (LABEL ACTION ARGS...)."
   (let* ((payload (alist-get 'payload interaction))
          (id (alist-get 'id interaction))
-         (decisions (or (alist-get 'availableDecisions payload) '("allow_once" "deny"))))
+         (decisions (or (alist-get 'availableDecisions payload)
+                        (if (equal (bb-agent-timeline--get payload 'subject 'kind) "plan")
+                            '("allow_once" "deny")
+                          '("allow_once" "allow_for_session" "deny")))))
     (pcase (alist-get 'kind payload)
       ("approval"
        (let ((plan (equal (bb-agent-timeline--get payload 'subject 'kind) "plan")))
