@@ -26,9 +26,11 @@
 ;; bb-agent.el is an Emacs frontend for bb (https://github.com/get-bb/bb),
 ;; the agent IDE that runs coding agents in threads, meant to be used
 ;; the way the bb GUI is used.  It treats bb as a headless component:
-;; every action is a call to the `bb' CLI, and live updates come from
+;; actions are calls to the `bb' CLI, and live updates come from
 ;; `bb-events' (https://github.com/conao3/ts-bb-events), which pushes the
 ;; server's change notifications and each thread's events as JSON lines.
+;; Allowing a command or file change for the session also goes through
+;; `bb-events', since the `bb' CLI has no command for it.
 ;;
 ;; M-x bb-agent lists the threads, as the GUI's sidebar does.  RET opens
 ;; a thread: its conversation streams in as the agent works, the work
