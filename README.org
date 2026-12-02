@@ -17,6 +17,8 @@ bb-agent.el uses bb as a headless component.  Actions are calls to the =bb= CLI,
 
 This is an unofficial package.  bb-events relies on bb's realtime socket, which bb doesn't document; [[https://github.com/get-bb/bb/issues/8300][get-bb/bb#8300]] proposes a stream of the change notifications for the =bb= CLI.
 
+The package is named =bb-agent= rather than =bb= to avoid colliding with Babashka's =bb= command and package namespace.
+
 * Install
 bb-agent.el needs Emacs 31.1, [[https://github.com/conao3/vow.el][vow]], the =bb= CLI connected to a bb server, and =bb-events= 0.3.0 or later.  [[https://github.com/jrblevin/markdown-mode][markdown-mode]] is optional; with it, replies are fontified as markdown.
 
