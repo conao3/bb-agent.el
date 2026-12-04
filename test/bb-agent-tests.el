@@ -813,13 +813,13 @@
        (pcase-let ((`(,promise ,resolve ,_) (vow-with-resolvers)))
          (cl-letf (((symbol-function 'bb-agent-thread-running-p) #'ignore)
                    ((symbol-function 'bb-agent--run-json) (lambda (&rest _) promise)))
-           (bb-agent-compose-send nil)
-           (let ((duplicate-blocked
-                  (condition-case nil (progn (bb-agent-compose-send nil) nil)
-                    (user-error t))))
+           (let* ((send (bb-agent-compose-send nil))
+                  (duplicate-blocked
+                   (condition-case nil (progn (bb-agent-compose-send nil) nil)
+                     (user-error t))))
              (insert " draft update")
              (funcall resolve '((delivery . "sent")))
-             (bb-agent-tests--wait (lambda () (not bb-agent-compose--sending)))
+             (vow-wait send)
              (list duplicate-blocked (buffer-string))))))
      '(t "Original draft update"))))
 
