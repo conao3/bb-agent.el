@@ -29,6 +29,7 @@
 (require 'bb-agent-core)
 (require 'bb-agent-thread)
 (require 'bb-agent-compose)
+(require 'text-property-search)
 
 (defcustom bb-agent-list-group-by 'none
   "How the thread list groups threads: `none', `project', `machine' or `section'.
@@ -59,6 +60,9 @@
 
 (defvar-local bb-agent-list--archived nil
   "Non-nil when the list shows archived threads.")
+
+(defvar-local bb-agent-list--requested-archived nil
+  "Whether the next refresh should fetch archived threads.")
 
 (defvar-local bb-agent-list--descending t
   "Non-nil when the list sorts newest first.")
@@ -313,16 +317,24 @@ so that the title keeps 30 columns."
       (insert (propertize (if bb-agent-list--archived "No archived threads.\n" "No threads.  Press + to start one.\n")
                           'face 'shadow)))
     (goto-char (point-min))
-    (let ((found (or (and thread-at-point (text-property-any (point-min) (point-max) 'bb-agent-thread thread-at-point))
-                     (and group-at-point (text-property-any (point-min) (point-max) 'bb-agent-group group-at-point)))))
-      (if found (goto-char found) (forward-line (1- line))))))
+    (let ((found (or (and thread-at-point (text-property-search-forward 'bb-agent-thread thread-at-point t))
+                     (and group-at-point (text-property-search-forward 'bb-agent-group group-at-point t)))))
+      (if found (goto-char (prop-match-beginning found)) (forward-line (1- line))))))
 
 (vow-defun bb-agent-list--refresh ()
   "Fetch the threads and redraw the current list buffer."
-  (let ((threads (vow-await (apply #'bb-agent--run-json "thread" "list"
-                                   (when bb-agent-list--archived '("--archived"))))))
-    (setq bb-agent-list--threads threads)
-    (bb-agent-list-redraw)))
+  (let* ((archived bb-agent-list--requested-archived)
+         (threads (vow-await (apply #'bb-agent--run-json "thread" "list"
+                                    (when archived '("--archived"))))))
+    (when (eq archived bb-agent-list--requested-archived)
+      (let ((switched (not (eq archived bb-agent-list--archived))))
+        (setq bb-agent-list--threads threads
+              bb-agent-list--archived archived)
+        (bb-agent-list-redraw)
+        (when switched
+          (goto-char (point-min))
+          (when-let* ((first (text-property-search-forward 'bb-agent-thread)))
+            (goto-char (prop-match-beginning first))))))))
 
 (defun bb-agent-list--mode-line ()
   "Return the list's status for the mode line."
@@ -772,7 +784,7 @@ VALUE is auto, stuck or off, as the GUI's Notify parent menu."
 (defun bb-agent-list-toggle-archived ()
   "Show archived threads, or the active ones again."
   (interactive)
-  (setq bb-agent-list--archived (not bb-agent-list--archived))
+  (setq bb-agent-list--requested-archived (not bb-agent-list--requested-archived))
   (bb-agent--refresh-now (current-buffer)))
 
 (defun bb-agent-list-choose-group (group)

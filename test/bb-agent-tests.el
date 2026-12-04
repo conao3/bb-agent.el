@@ -823,4 +823,54 @@
              (list duplicate-blocked (buffer-string))))))
      '(t "Original draft update"))))
 
+(cort-deftest bb-agent/list-keeps-displayed-view-while-switching
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-list-mode)
+       (let ((buffer (current-buffer))
+             (requests nil)
+             (bb-agent-list-group-by 'none))
+         (setq bb-agent-list--threads '(((id . "active") (title . "Active thread"))))
+         (cl-letf (((symbol-function 'bb-agent--projects) #'ignore)
+                   ((symbol-function 'bb-agent--machines) #'ignore)
+                   ((symbol-function 'bb-agent--run-json)
+                    (lambda (&rest args)
+                      (pcase-let ((`(,promise ,resolve ,_) (vow-with-resolvers)))
+                        (push (cons args resolve) requests)
+                        promise))))
+           (bb-agent-list-redraw)
+           (let* ((refresh (bb-agent--refresh-now buffer))
+                  (resolve-active (cdar requests)))
+             (bb-agent-list-toggle-archived)
+             (funcall resolve-active '(((id . "stale") (title . "Stale active thread"))))
+             (bb-agent-tests--wait (lambda () (= (length requests) 2)))
+             (let* ((retained (and (not bb-agent-list--archived)
+                                   (equal (alist-get 'id (car bb-agent-list--threads)) "active")))
+                    (requested (caar requests)))
+               (funcall (cdar requests) '(((id . "archived") (title . "Archived example"))))
+               (vow-wait refresh)
+               (list retained requested bb-agent-list--archived
+                     (bb-agent-list--thread-id)))))))
+     '(t ("thread" "list" "--archived") t "archived"))))
+
+(cort-deftest bb-agent/list-keeps-selected-thread-after-reordering
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-list-mode)
+       (let ((bb-agent-list-group-by 'none)
+             (bb-agent-list-sort 'updated))
+         (cl-letf (((symbol-function 'bb-agent--projects) #'ignore)
+                   ((symbol-function 'bb-agent--machines) #'ignore))
+           (setq bb-agent-list--threads
+                 (bb-agent--parse-json "[{\"id\":\"a\",\"title\":\"Thread A\",\"updatedAt\":20},
+                                         {\"id\":\"b\",\"title\":\"Thread B\",\"updatedAt\":10}]"))
+           (bb-agent-list-redraw)
+           (goto-char (point-min))
+           (setq bb-agent-list--threads
+                 (bb-agent--parse-json "[{\"id\":\"a\",\"title\":\"Thread A\",\"updatedAt\":20},
+                                         {\"id\":\"b\",\"title\":\"Thread B\",\"updatedAt\":30}]"))
+           (bb-agent-list-redraw)
+           (bb-agent-list--thread-id))))
+     "a")))
+
 ;;; bb-agent-tests.el ends here
