@@ -463,6 +463,7 @@ MODE defaults to `special-mode'."
     ("connected" (setq bb-agent-list--events-state 'live)
      (bb-agent--schedule-refresh (get-buffer bb-agent-list-buffer-name)))
     ("disconnected" (setq bb-agent-list--events-state 'reconnecting))
+    ("error" (setq bb-agent-list--events-state (or (alist-get 'Message record) "error")))
     ("changed"
      (when (and (equal (alist-get 'Entity record) "thread") (bb-agent-list--relevant-p record))
        (bb-agent--schedule-refresh (get-buffer bb-agent-list-buffer-name)))))
@@ -477,8 +478,9 @@ MODE defaults to `special-mode'."
                     "bb-events" '("changes" "follow-changes" "--targets" "Kind=thread-list")
                     #'bb-agent-list--on-record
                     (lambda (status)
-                      (setq bb-agent-list--events-process nil
-                            bb-agent-list--events-state (format "stopped (%s)" status))
+                      (setq bb-agent-list--events-process nil)
+                      (unless (stringp bb-agent-list--events-state)
+                        (setq bb-agent-list--events-state (format "stopped (%s)" status)))
                       (force-mode-line-update t)))))
       (if (stringp process)
           (progn (setq bb-agent-list--events-state (format "not following (%s)" process))
@@ -489,8 +491,7 @@ MODE defaults to `special-mode'."
 (defun bb-agent-list-events-stop ()
   "Stop following the thread list."
   (interactive)
-  (when (process-live-p bb-agent-list--events-process)
-    (delete-process bb-agent-list--events-process))
+  (bb-agent--stop-lines bb-agent-list--events-process)
   (setq bb-agent-list--events-process nil
         bb-agent-list--events-state 'stopped))
 
@@ -865,6 +866,13 @@ Choosing the current order again reverses it, as the GUI's menu does."
   "$" #'bb-agent-usage
   "V" #'bb-agent-updates)
 
+(defun bb-agent-list--kill ()
+  "Cancel refresh and release the subscription owned by the list."
+  (bb-agent--cancel-refresh)
+  (when (and (eq (current-buffer) (get-buffer bb-agent-list-buffer-name))
+             (not bb-agent-change-functions))
+    (bb-agent-list-events-stop)))
+
 (define-derived-mode bb-agent-list-mode special-mode "bb threads"
   "Major mode that lists bb threads and follows their changes.
 \\{bb-agent-list-mode-map}"
@@ -872,7 +880,8 @@ Choosing the current order again reverses it, as the GUI's menu does."
   (setq-local revert-buffer-function (lambda (&rest _) (bb-agent--refresh-now (current-buffer))))
   (setq-local mode-line-process '(:eval (bb-agent-list--mode-line)))
   (setq-local truncate-lines t)
-  (add-hook 'window-size-change-functions #'bb-agent-list--window-resized nil t))
+  (add-hook 'window-size-change-functions #'bb-agent-list--window-resized nil t)
+  (add-hook 'kill-buffer-hook #'bb-agent-list--kill nil t))
 
 (defun bb-agent-list ()
   "List the bb threads and follow their changes."

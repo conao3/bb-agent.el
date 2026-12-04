@@ -146,31 +146,50 @@ ON-RECORD receives each line parsed as an alist; a line that does not
 parse is skipped.  ON-EXIT is called with the process status text when
 the process ends.  Return the process, or a string that explains why
 it could not start."
-  (condition-case err
-      (let ((default-directory (bb-agent--local-directory)))
-        (make-process
-         :name name
-         :command (append bb-agent-events-command args)
-         :buffer nil
-         :stderr (get-buffer-create (format " *%s stderr*" name))
-         :connection-type 'pipe
-         :noquery t
-         :filter
-         (lambda (process chunk)
-           (let ((split (bb-agent--split-lines (or (process-get process 'bb-agent-pending) "") chunk)))
-             (process-put process 'bb-agent-pending (cdr split))
-             (dolist (line (car split))
-               (unless (string-empty-p (string-trim line))
-                 (condition-case err
-                     (funcall on-record (bb-agent--parse-json line))
-                   (json-error (message "bb: ignored a bb-events line: %s" (error-message-string err)))
-                   (error (message "bb: handling a bb-events line failed: %s"
-                                   (error-message-string err))))))))
-         :sentinel
-         (lambda (process event)
-           (unless (process-live-p process)
-             (funcall on-exit (string-trim event))))))
-    (error (format "%s: %s" (car bb-agent-events-command) (error-message-string err)))))
+  (let ((stderr (generate-new-buffer (format " *%s stderr*" name))))
+    (condition-case err
+        (let ((default-directory (bb-agent--local-directory)))
+          (make-process
+           :name name
+           :command (append bb-agent-events-command args)
+           :buffer nil
+           :stderr stderr
+           :coding 'utf-8-unix
+           :connection-type 'pipe
+           :noquery t
+           :filter
+           (lambda (process chunk)
+             (let ((split (bb-agent--split-lines (or (process-get process 'bb-agent-pending) "") chunk)))
+               (process-put process 'bb-agent-pending (cdr split))
+               (dolist (line (car split))
+                 (unless (string-empty-p (string-trim line))
+                   (condition-case err
+                       (funcall on-record (bb-agent--parse-json line))
+                     (json-error (message "bb: ignored a bb-events line: %s" (error-message-string err)))
+                     (error (message "bb: handling a bb-events line failed: %s"
+                                     (error-message-string err))))))))
+           :sentinel
+           (lambda (process event)
+             (unless (process-live-p process)
+               (bb-agent--kill-stderr stderr)
+               (unless (process-get process 'bb-agent-stopping)
+                 (funcall on-exit (string-trim event)))))))
+      (error
+       (bb-agent--kill-stderr stderr)
+       (format "%s: %s" (car bb-agent-events-command) (error-message-string err))))))
+
+(defun bb-agent--kill-stderr (buffer)
+  "Dispose of the event process's stderr BUFFER and pipe."
+  (when (buffer-live-p buffer)
+    (when-let* ((pipe (get-buffer-process buffer)))
+      (delete-process pipe))
+    (kill-buffer buffer)))
+
+(defun bb-agent--stop-lines (process)
+  "Stop the event PROCESS without calling its exit handler."
+  (when (processp process)
+    (process-put process 'bb-agent-stopping t)
+    (delete-process process)))
 
 (defvar bb-agent--events-version-checked nil
   "Non-nil once bb-events was found to be new enough.")
@@ -212,11 +231,17 @@ it could not start."
 (defvar-local bb-agent--refresh-again nil
   "Non-nil when the current buffer needs another refresh after this one.")
 
+(defun bb-agent--cancel-refresh ()
+  "Cancel the pending refresh of the current buffer."
+  (when bb-agent--refresh-timer
+    (cancel-timer bb-agent--refresh-timer)
+    (setq bb-agent--refresh-timer nil)))
+
 (defun bb-agent--refresh-now (buffer)
   "Refresh BUFFER, or mark it to refresh again if a refresh runs."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (setq bb-agent--refresh-timer nil)
+      (bb-agent--cancel-refresh)
       (if bb-agent--refresh-running
           (setq bb-agent--refresh-again t)
         (setq bb-agent--refresh-running t

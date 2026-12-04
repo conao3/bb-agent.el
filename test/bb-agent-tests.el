@@ -723,4 +723,104 @@
 (cort-deftest bb-agent/old-bb-events
   '((:equal (bb-agent-tests--old-events) "The bb-events 0.1.0 is too old; bb-agent needs 0.3.0 or newer")))
 
+(defun bb-agent-tests--stream-cleanup ()
+  "Close the list and one thread while a second thread follows events."
+  (bb-agent-tests--with-fake dir
+    (bb-agent-tests--write-events dir
+                                  (list (bb-agent-tests--event 1 "turn/started" nil "active")))
+    (let* ((list-buffer (bb-agent))
+           (first (bb-agent-thread-open "thr_1"))
+           (second (bb-agent-thread-open "thr_2"))
+           (list-process bb-agent-list--events-process)
+           (first-process (buffer-local-value 'bb-agent-thread--process first))
+           (second-process (buffer-local-value 'bb-agent-thread--process second)))
+      (bb-agent-tests--wait (lambda () (buffer-local-value 'bb-agent-thread--tick-timer first)))
+      (let ((tick (buffer-local-value 'bb-agent-thread--tick-timer first)))
+        (with-current-buffer first
+          (bb-agent--schedule-refresh first 20)
+          (bb-agent-thread--schedule-redraw))
+        (let ((refresh (buffer-local-value 'bb-agent--refresh-timer first))
+              (redraw (buffer-local-value 'bb-agent-thread--redraw-timer first)))
+          (kill-buffer list-buffer)
+          (kill-buffer first)
+          (let ((first-clean
+                 (and (not (process-live-p first-process))
+                      (process-live-p second-process)
+                      (not (process-live-p list-process))
+                      (not (bb-agent-compose--find "thr_1"))
+                      (bb-agent-compose--find "thr_2")
+                      (not (seq-some (lambda (timer) (memq timer timer-list))
+                                     (list tick refresh redraw))))))
+            (with-current-buffer (bb-agent-compose--find "thr_2")
+              (insert "Unsent draft"))
+            (kill-buffer second)
+            (list first-clean
+                  (not (process-live-p second-process))
+                  (not (seq-some (lambda (buffer) (string-match-p "bb-events.*stderr" (buffer-name buffer)))
+                                 (buffer-list)))
+                  (with-current-buffer (bb-agent-compose--find "thr_2") (buffer-string)))))))))
+
+(cort-deftest bb-agent/stream-cleanup
+  '((:equal (bb-agent-tests--stream-cleanup) '(t t t "Unsent draft"))))
+
+(cort-deftest bb-agent/stream-start-failure-cleans-stderr
+  '((:equal
+     (let ((bb-agent-events-command (list "/nonexistent/bb-agent-test")))
+       (list (stringp (bb-agent--start-lines "bb-agent missing" nil #'ignore #'ignore))
+             (get-buffer " *bb-agent missing stderr*")))
+     '(t nil))))
+
+(cort-deftest bb-agent/thread-redraw-while-narrowed
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-thread-mode)
+       (setq bb-agent-thread--loaded t)
+       (dolist (event (bb-agent-tests--events))
+         (bb-agent-timeline-apply bb-agent-thread--timeline event))
+       (bb-agent-thread-redraw)
+       (goto-char (point-min))
+       (search-forward "Fixed the Makefile")
+       (narrow-to-region (match-beginning 0) (match-end 0))
+       (bb-agent-thread-redraw)
+       (list (buffer-narrowed-p) (buffer-string)
+             (save-restriction (widen) (> (buffer-size) 40))))
+     '(t "Fixed the Makefile" t))))
+
+(cort-deftest bb-agent/thread-empty-and-disconnected
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-thread-mode)
+       (setq bb-agent-thread--connection 'live)
+       (bb-agent-thread-redraw)
+       (let ((empty (buffer-string)))
+         (setq bb-agent-thread--loaded t)
+         (bb-agent-timeline-apply bb-agent-thread--timeline
+                                  (bb-agent-tests--event 1 "turn/started" nil "active"))
+         (bb-agent-thread-redraw)
+         (let ((ticking (timerp bb-agent-thread--tick-timer)))
+           (bb-agent-thread--on-record (current-buffer) '((Type . "disconnected")))
+           (bb-agent-thread-redraw)
+           (list empty ticking bb-agent-thread--tick-timer
+                 (string-prefix-p "   ·  reconnecting" (bb-agent-thread--header))))))
+     '("No events yet.\n" t nil t))))
+
+(cort-deftest bb-agent/composer-retains-edits-during-send
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-compose-mode)
+       (setq bb-agent-compose-thread-id "thr_1")
+       (insert "Original")
+       (pcase-let ((`(,promise ,resolve ,_) (vow-with-resolvers)))
+         (cl-letf (((symbol-function 'bb-agent-thread-running-p) #'ignore)
+                   ((symbol-function 'bb-agent--run-json) (lambda (&rest _) promise)))
+           (bb-agent-compose-send nil)
+           (let ((duplicate-blocked
+                  (condition-case nil (progn (bb-agent-compose-send nil) nil)
+                    (user-error t))))
+             (insert " draft update")
+             (funcall resolve '((delivery . "sent")))
+             (bb-agent-tests--wait (lambda () (not bb-agent-compose--sending)))
+             (list duplicate-blocked (buffer-string))))))
+     '(t "Original draft update"))))
+
 ;;; bb-agent-tests.el ends here

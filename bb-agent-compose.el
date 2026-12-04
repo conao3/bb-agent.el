@@ -64,6 +64,9 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
 :files :send-at, and for a new thread :project :machine :environment
 :base-branch.")
 
+(defvar-local bb-agent-compose--sending nil
+  "Non-nil while a send from this composer is in flight.")
+
 (defun bb-agent-compose--get (key)
   "Return the composer setting KEY."
   (plist-get bb-agent-compose--settings key))
@@ -340,6 +343,32 @@ They are the agent's commands and the GUI's own handoff."
   (bb-agent-compose--set :plan nil)
   (bb-agent-compose--set :edit nil))
 
+(defun bb-agent-compose--submit (text command done)
+  "Send TEXT with COMMAND and call DONE with the result.
+COMMAND receives the temporary text file.  Keep edits made during the
+send.  DONE also receives whether the original composer was cleared."
+  (let* ((buffer (current-buffer))
+         (tick (buffer-chars-modified-tick))
+         (settings (copy-tree bb-agent-compose--settings))
+         (promise (bb-agent--with-text-file text command)))
+    (setq bb-agent-compose--sending t)
+    (bb-agent--action
+     (vow-finally promise
+                  (lambda ()
+                    (when (buffer-live-p buffer)
+                      (with-current-buffer buffer
+                        (setq bb-agent-compose--sending nil)))))
+     (lambda (output)
+       (let ((cleared
+              (when (buffer-live-p buffer)
+                (with-current-buffer buffer
+                  (when (and (derived-mode-p 'bb-agent-compose-mode)
+                             (= tick (buffer-chars-modified-tick))
+                             (equal settings bb-agent-compose--settings))
+                    (bb-agent-compose--sent)
+                    t)))))
+         (funcall done output cleared))))))
+
 (defun bb-agent-compose-send (steer)
   "Send the message.
 To a working thread, the message is queued as its next turn, or with
@@ -347,8 +376,9 @@ STEER (\\[universal-argument]) it steers the running turn, as
 `bb-agent-compose-followup' says.  STEER may also name the delivery,
 \"queue\" or \"steer\".  In a new thread's composer, start the thread."
   (interactive "P")
-  (let ((text (string-trim (buffer-string)))
-        (buffer (current-buffer)))
+  (when bb-agent-compose--sending
+    (user-error "A message is already being sent"))
+  (let ((text (save-restriction (widen) (string-trim (buffer-string)))))
     (when (string-empty-p text)
       (user-error "Write a message first"))
     (cond
@@ -359,12 +389,9 @@ STEER (\\[universal-argument]) it steers the running turn, as
      ((bb-agent-compose--get :edit)
       (let ((id bb-agent-compose-thread-id))
         (message "bb: editing the message...")
-        (bb-agent--action
-         (bb-agent--with-text-file
-          text (lambda (file) (bb-agent--run "thread" "edit-message" id "--message-file" file)))
-         (lambda (_)
-           (when (buffer-live-p buffer)
-             (with-current-buffer buffer (bb-agent-compose--sent)))
+        (bb-agent-compose--submit
+         text (lambda (file) (bb-agent--run "thread" "edit-message" id "--message-file" file))
+         (lambda (_output _cleared)
            (bb-agent-thread-show-latest id)
            (message "bb: message edited")))))
      (t
@@ -374,14 +401,11 @@ STEER (\\[universal-argument]) it steers the running turn, as
                          ((not running) "auto")
                          ((eq (not steer) (eq bb-agent-compose-followup 'queue)) "queue")
                          (t "steer"))))
-        (bb-agent--action
-         (bb-agent--with-text-file
-          text (lambda (file)
-                 (apply #'bb-agent--run-json "thread" "tell" id "--message-file" file "--mode" mode
-                        (bb-agent-compose--execution-args))))
-         (lambda (output)
-           (when (buffer-live-p buffer)
-             (with-current-buffer buffer (bb-agent-compose--sent)))
+        (bb-agent-compose--submit
+         text (lambda (file)
+                (apply #'bb-agent--run-json "thread" "tell" id "--message-file" file "--mode" mode
+                       (bb-agent-compose--execution-args)))
+         (lambda (output _cleared)
            (bb-agent-thread-show-latest id)
            (message "bb: %s" (pcase (alist-get 'delivery output)
                                ("queued" "queued as the next turn")
@@ -422,12 +446,11 @@ again from there."
                 (when (bb-agent-compose--get :base-branch) (list "--base-branch" (bb-agent-compose--get :base-branch)))
                 (when (bb-agent-compose--get :provider) (list "--provider" (bb-agent-compose--get :provider)))
                 (bb-agent-compose--execution-args))))
-    (bb-agent--action
-     (bb-agent--with-text-file
-      text (lambda (file) (apply #'bb-agent--run-json "thread" "spawn" "--prompt-file" file args)))
-     (lambda (output)
+    (bb-agent-compose--submit
+     text (lambda (file) (apply #'bb-agent--run-json "thread" "spawn" "--prompt-file" file args))
+     (lambda (output cleared)
        (let ((id (or (alist-get 'id output) (alist-get 'id (alist-get 'thread output)))))
-         (when (buffer-live-p buffer)
+         (when (and cleared (buffer-live-p buffer))
            (let ((window (get-buffer-window buffer)))
              (kill-buffer buffer)
              (when (window-live-p window)
@@ -438,8 +461,7 @@ again from there."
   "Hand the composer's thread off to a new thread, then send FOLLOW-UP there.
 The new thread works in the same environment, section and parent, with
 the prompt the GUI's Handoff writes: Continue from @thread:ID."
-  (let* ((buffer (current-buffer))
-         (source bb-agent-compose-thread-id)
+  (let* ((source bb-agent-compose-thread-id)
          (meta (buffer-local-value 'bb-agent-thread--meta (bb-agent-thread-buffer source)))
          (thread (alist-get 'thread meta))
          (environment (alist-get 'environment meta))
@@ -463,12 +485,9 @@ the prompt the GUI's Handoff writes: Continue from @thread:ID."
                 (bb-agent-compose--execution-args))))
     (unless (and (alist-get 'projectId thread) (alist-get 'id environment))
       (user-error "Wait until the thread has loaded, then hand it off"))
-    (bb-agent--action
-     (bb-agent--with-text-file
-      prompt (lambda (file) (apply #'bb-agent--run-json "thread" "spawn" "--prompt-file" file args)))
-     (lambda (output)
-       (when (buffer-live-p buffer)
-         (with-current-buffer buffer (bb-agent-compose--sent)))
+    (bb-agent-compose--submit
+     prompt (lambda (file) (apply #'bb-agent--run-json "thread" "spawn" "--prompt-file" file args))
+     (lambda (output _cleared)
        (when-let* ((window (get-buffer-window (bb-agent-thread-buffer source))))
          (select-window window))
        (bb-agent-thread-open (or (alist-get 'id output) (alist-get 'id (alist-get 'thread output))))))))

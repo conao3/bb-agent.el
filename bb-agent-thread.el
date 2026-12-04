@@ -194,7 +194,25 @@ Between items, the item before POSITION is the anchor."
 (defun bb-agent-thread-redraw ()
   "Redraw the current thread buffer, keeping point and the windows in place."
   (interactive)
-  (setq bb-agent-thread--redraw-timer nil)
+  (when bb-agent-thread--redraw-timer
+    (cancel-timer bb-agent-thread--redraw-timer)
+    (setq bb-agent-thread--redraw-timer nil))
+  (let ((bounds (and (buffer-narrowed-p) (cons (point-min) (point-max)))))
+    (widen)
+    (let ((start (and bounds (bb-agent-thread--anchor-at (car bounds))))
+          (end (and bounds (bb-agent-thread--anchor-at (cdr bounds))))
+          (end-at-max (and bounds (= (cdr bounds) (point-max)))))
+      (unwind-protect
+          (bb-agent-thread--render)
+        (when bounds
+          (let ((from (or (bb-agent-thread--restore start) (point-min)))
+                (to (if end-at-max (point-max)
+                      (or (bb-agent-thread--restore end) (point-max)))))
+            (narrow-to-region (min from to) to))))))
+  (bb-agent-thread--update-tick))
+
+(defun bb-agent-thread--render ()
+  "Replace the contents of the widened thread buffer."
   (let ((places (bb-agent-thread--save-places))
         (inhibit-read-only t))
     (erase-buffer)
@@ -203,7 +221,10 @@ Between items, the item before POSITION is the anchor."
       (insert (propertize (format "Cannot follow this thread: %s\n" bb-agent-thread--connection)
                           'face 'bb-agent-failed)))
      ((not bb-agent-thread--loaded)
-      (insert (propertize "Loading…\n" 'face 'shadow))))
+      (insert (propertize (if (eq bb-agent-thread--connection 'live)
+                              "No events yet.\n"
+                            "Loading…\n")
+                          'face 'shadow))))
     (when bb-agent-thread--timeline
       (bb-agent-timeline-insert bb-agent-thread--timeline))
     (when bb-agent-thread--queue
@@ -233,8 +254,7 @@ Between items, the item before POSITION is the anchor."
         (goto-char position)
         (dolist (window (get-buffer-window-list (current-buffer) nil t))
           (set-window-point window position)
-          (set-window-start window (save-excursion (goto-char position) (line-beginning-position)) t)))))
-  (bb-agent-thread--update-tick))
+          (set-window-start window (save-excursion (goto-char position) (line-beginning-position)) t))))))
 
 (defun bb-agent-thread--title-of (meta)
   "Return the title in META, the output of `bb thread show'."
@@ -513,7 +533,9 @@ pull request menu."
 
 (defun bb-agent-thread--update-tick ()
   "Redraw every second while a turn runs, for the elapsed times."
-  (let ((running (and bb-agent-thread--timeline (bb-agent-timeline-running-p bb-agent-thread--timeline))))
+  (let ((running (and (eq bb-agent-thread--connection 'live)
+                      bb-agent-thread--timeline
+                      (bb-agent-timeline-running-p bb-agent-thread--timeline))))
     (cond
      ((and running (not bb-agent-thread--tick-timer))
       (let ((buffer (current-buffer)))
@@ -538,6 +560,11 @@ pull request menu."
     (string-join
      (delq nil
            (list (concat " " (propertize (or (bb-agent-thread--title) "") 'face 'bold))
+                 (pcase bb-agent-thread--connection
+                   ('live nil)
+                   ('connecting "connecting")
+                   ('reconnecting (propertize "reconnecting" 'face 'warning))
+                   (other (propertize (format "%s" other) 'face 'error)))
                  (cond (pending (propertize "waiting for you (a)" 'face 'bb-agent-attention))
                        (running (propertize "working (s: stop)" 'face 'bb-agent-running))
                        ((or (equal (alist-get 'status thread) "active") (bb-agent-thread--background-tasks))
@@ -549,12 +576,7 @@ pull request menu."
                  (when (and bb-agent-thread--context (numberp (car bb-agent-thread--context))
                             (numberp (cdr bb-agent-thread--context)) (> (cdr bb-agent-thread--context) 0))
                    (format "context %d%%" (round (* 100.0 (/ (float (car bb-agent-thread--context))
-                                                            (cdr bb-agent-thread--context))))))
-                 (pcase bb-agent-thread--connection
-                   ('live nil)
-                   ('connecting "connecting")
-                   ('reconnecting (propertize "reconnecting" 'face 'warning))
-                   (other (propertize (format "%s" other) 'face 'error)))))
+                                                            (cdr bb-agent-thread--context))))))))
      "  ·  ")))
 
 
@@ -573,9 +595,11 @@ pull request menu."
          (setq bb-agent-thread--connection 'live)
          (when (alist-get 'Reconnected record)
            (bb-agent-thread--refresh-meta))
+         (bb-agent-thread--schedule-redraw)
          (force-mode-line-update))
         ("disconnected"
          (setq bb-agent-thread--connection 'reconnecting)
+         (bb-agent-thread--schedule-redraw)
          (force-mode-line-update))
         ("changed"
          (bb-agent-thread--refresh-meta))
@@ -586,8 +610,7 @@ pull request menu."
 (defun bb-agent-thread--start (buffer)
   "Start following the thread of BUFFER from its last event."
   (with-current-buffer buffer
-    (when (process-live-p bb-agent-thread--process)
-      (delete-process bb-agent-thread--process))
+    (bb-agent--stop-lines bb-agent-thread--process)
     (let ((process (bb-agent--start-lines
                     (format "bb-events %s" bb-agent-thread-id)
                     (list "threads" "follow-events" "--thread-id" bb-agent-thread-id
@@ -597,11 +620,13 @@ pull request menu."
                     (lambda (status)
                       (when (buffer-live-p buffer)
                         (with-current-buffer buffer
+                          (setq bb-agent-thread--process nil)
                           (unless (stringp bb-agent-thread--connection)
                             (setq bb-agent-thread--connection (format "bb-events stopped (%s)" status)))
                           (bb-agent-thread--schedule-redraw)))))))
       (if (stringp process)
-          (setq bb-agent-thread--connection process)
+          (setq bb-agent-thread--process nil
+                bb-agent-thread--connection process)
         (setq bb-agent-thread--process process
               bb-agent-thread--connection 'connecting)))))
 
@@ -664,10 +689,22 @@ As in the GUI, news while the thread is shown is marked read."
 
 (defun bb-agent-thread--kill ()
   "Stop following the thread when its buffer is killed."
-  (when (process-live-p bb-agent-thread--process)
-    (delete-process bb-agent-thread--process))
+  (bb-agent--stop-lines bb-agent-thread--process)
+  (bb-agent--cancel-refresh)
   (dolist (timer (list bb-agent-thread--redraw-timer bb-agent-thread--tick-timer))
-    (when timer (cancel-timer timer))))
+    (when timer (cancel-timer timer)))
+  (when-let* ((id bb-agent-thread-id)
+              (composer (bb-agent-compose--find id)))
+    (dolist (window (get-buffer-window-list composer nil t))
+      (when (and (equal (window-parameter window 'bb-agent-composer) id)
+                 (eq (window-deletable-p window) t))
+        (delete-window window)))
+    (with-current-buffer composer
+      (when (and (zerop (buffer-size))
+                 (not bb-agent-compose--sending)
+                 (not (cl-loop for (_ value) on bb-agent-compose--settings by #'cddr
+                               thereis value)))
+        (kill-buffer composer)))))
 
 
 ;;; Folding and moving
