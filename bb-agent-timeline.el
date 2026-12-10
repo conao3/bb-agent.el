@@ -344,11 +344,13 @@ timeline matches what reading the thread again shows."
 
 (defun bb-agent-timeline--format-duration (seconds)
   "Format SECONDS like the GUI: 4s, 1m 3s, 2h 5m."
-  (cond
-   ((null seconds) "")
-   ((< seconds 60) (format "%ds" (round seconds)))
-   ((< seconds 3600) (format "%dm %ds" (floor seconds 60) (mod (round seconds) 60)))
-   (t (format "%dh %dm" (floor seconds 3600) (mod (floor seconds 60) 60)))))
+  (if (null seconds)
+      ""
+    (let ((total (round seconds)))
+      (cond
+       ((< total 60) (format "%ds" total))
+       ((< total 3600) (format "%dm %ds" (/ total 60) (% total 60)))
+       (t (format "%dh %dm" (/ total 3600) (% (/ total 60) 60)))))))
 
 (defun bb-agent-timeline--failed-p (item)
   "Return non-nil when ITEM failed."
@@ -1106,7 +1108,7 @@ The GUI's rule: among the rows after CUTOFF that the user did not write,
 the first row to resume reading at.  In a settled turn, the work before
 the turn's last reply is skipped; other system rows count only when they
 are errors.  RUNNING says whether the last turn still runs."
-  (when cutoff
+  (when (and cutoff segments)
     (let* ((starts (mapcar #'bb-agent-timeline--segment-start segments))
            (last-turn (bb-agent-item-turn (car (last starts))))
            (replies (make-hash-table :test #'equal))
