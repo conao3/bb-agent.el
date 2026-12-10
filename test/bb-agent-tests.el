@@ -496,7 +496,12 @@
             "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Ran 1 command, edited 1 file  1 error\n\n  NEW ────────────────────────────────────────\n\nFixed the Makefile.\n")
     (:equal (let ((bb-agent-timeline-unread-cutoff nil))
               (bb-agent-tests--render (bb-agent-tests--events)))
-            (bb-agent-tests--render (bb-agent-tests--events)))))
+            (bb-agent-tests--render (bb-agent-tests--events)))
+    (:equal (let ((bb-agent-timeline-unread-cutoff 2500))
+              (with-temp-buffer
+                (bb-agent-timeline-insert (bb-agent-timeline-create))
+                (buffer-string)))
+            "")))
 
 (cort-deftest bb-agent/pull-request-card
   '((:equal (with-temp-buffer
@@ -872,5 +877,27 @@
            (bb-agent-list-redraw)
            (bb-agent-list--thread-id))))
      "a")))
+
+(cort-deftest bb-agent/format-duration-boundaries
+  '((:equal (bb-agent-timeline--format-duration 59.6) "1m 0s")
+    (:equal (bb-agent-timeline--format-duration 119.6) "2m 0s")
+    (:equal (bb-agent-timeline--format-duration 3599.7) "1h 0m")))
+
+(cort-deftest bb-agent/respond-without-actions
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-thread-mode)
+       (bb-agent-timeline-apply
+        bb-agent-thread--timeline
+        (bb-agent-tests--event
+         1 "system/interaction/lifecycle"
+         '((interaction . ((id . "pint_9")
+                           (status . "pending")
+                           (payload . ((kind . "plugin"))))))))
+       (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "")))
+         (condition-case nil
+             (progn (bb-agent-thread-respond) nil)
+           (user-error t))))
+     t)))
 
 ;;; bb-agent-tests.el ends here
