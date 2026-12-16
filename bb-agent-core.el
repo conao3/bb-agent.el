@@ -116,14 +116,21 @@ A buffer killed while it waited is not reported."
 
 (defun bb-agent--with-text-file (text function)
   "Write TEXT to a private temporary file and call FUNCTION with its name.
-FUNCTION returns a vow.  The file is deleted when the vow settles."
-  (let ((file (make-temp-file "bb-agent-")))
-    (set-file-modes file #o600)
-    (let ((coding-system-for-write 'utf-8-unix))
-      (with-temp-file file
-        (insert text)))
-    (vow-finally (funcall function file)
-                 (lambda () (ignore-errors (delete-file file))))))
+FUNCTION returns a vow.  Delete the file when the vow settles or
+when the write or command setup exits before producing a vow."
+  (let* ((file (make-temp-file "bb-agent-"))
+         (cleanup (lambda () (ignore-errors (delete-file file))))
+         (started nil))
+    (unwind-protect
+        (progn
+          (set-file-modes file #o600)
+          (let ((coding-system-for-write 'utf-8-unix))
+            (with-temp-file file
+              (insert text)))
+          (prog1 (vow-finally (funcall function file) cleanup)
+            (setq started t)))
+      (unless started
+        (funcall cleanup)))))
 
 (defun bb-agent--action (vow done)
   "Report the outcome of VOW: call DONE with its value, or show its error."
@@ -140,12 +147,24 @@ and REST is the text after the last newline."
          (parts (split-string text "\n")))
     (cons (butlast parts) (car (last parts)))))
 
+(defun bb-agent--dispatch-line (line on-record)
+  "Parse one bb-events LINE and call ON-RECORD with the event object."
+  (unless (string-blank-p line)
+    (condition-case err
+        (let ((record (bb-agent--parse-json line)))
+          (if (and (string-prefix-p "{" (string-trim-left line))
+                   (stringp (alist-get 'Type record)))
+              (funcall on-record record)
+            (message "bb: ignored a bb-events line without a record type")))
+      (json-error (message "bb: ignored a malformed bb-events line"))
+      (error (message "bb: handling a bb-events line failed: %s"
+                      (error-message-string err))))))
+
 (defun bb-agent--start-lines (name args on-record on-exit)
-  "Run bb-events with ARGS as process NAME and call ON-RECORD per output line.
-ON-RECORD receives each line parsed as an alist; a line that does not
-parse is skipped.  ON-EXIT is called with the process status text when
-the process ends.  Return the process, or a string that explains why
-it could not start."
+  "Run bb-events with ARGS as process NAME and call ON-RECORD per line.
+ON-RECORD receives each record as an alist.  ON-EXIT receives the
+status text after the last record, except on an explicit stop.
+Return the process or a string that explains why it could not start."
   (let ((stderr (generate-new-buffer (format " *%s stderr*" name))))
     (condition-case err
         (let ((default-directory (bb-agent--local-directory)))
@@ -159,24 +178,31 @@ it could not start."
            :noquery t
            :filter
            (lambda (process chunk)
-             (let ((split (bb-agent--split-lines (or (process-get process 'bb-agent-pending) "") chunk)))
-               (process-put process 'bb-agent-pending (cdr split))
-               (dolist (line (car split))
-                 (unless (string-empty-p (string-trim line))
-                   (condition-case err
-                       (funcall on-record (bb-agent--parse-json line))
-                     (json-error (message "bb: ignored a bb-events line: %s" (error-message-string err)))
-                     (error (message "bb: handling a bb-events line failed: %s"
-                                     (error-message-string err))))))))
+             (unless (process-get process 'bb-agent-stopping)
+               (let ((split (bb-agent--split-lines (process-get process 'bb-agent-pending) chunk)))
+                 ;; Update the carry first: a callback may run a recursive read.
+                 (process-put process 'bb-agent-pending (cdr split))
+                 (dolist (line (car split))
+                   (unless (process-get process 'bb-agent-stopping)
+                     (bb-agent--dispatch-line line on-record))))))
            :sentinel
            (lambda (process event)
-             (unless (process-live-p process)
-               (bb-agent--kill-stderr stderr)
-               (unless (process-get process 'bb-agent-stopping)
-                 (funcall on-exit (string-trim event)))))))
-      (error
+             (unless (or (process-live-p process) (process-get process 'bb-agent-exited))
+               (process-put process 'bb-agent-exited t)
+               (unwind-protect
+                   (when-let* ((tail (process-get process 'bb-agent-pending)))
+                     ;; A complete last record may be missing its newline.
+                     (unless (process-get process 'bb-agent-stopping)
+                       (bb-agent--dispatch-line tail on-record)))
+                 (process-put process 'bb-agent-pending nil)
+                 (bb-agent--kill-stderr stderr)
+                 (unless (process-get process 'bb-agent-stopping)
+                   (funcall on-exit (string-trim event))))))))
+      ((error quit)
        (bb-agent--kill-stderr stderr)
-       (format "%s: %s" (car bb-agent-events-command) (error-message-string err))))))
+       (if (eq (car err) 'quit)
+           (signal (car err) (cdr err))
+         (format "%s: %s" (car bb-agent-events-command) (error-message-string err)))))))
 
 (defun bb-agent--kill-stderr (buffer)
   "Dispose of the event process's stderr BUFFER and pipe."
@@ -189,7 +215,8 @@ it could not start."
   "Stop the event PROCESS without calling its exit handler."
   (when (processp process)
     (process-put process 'bb-agent-stopping t)
-    (delete-process process)))
+    (when (process-live-p process)
+      (delete-process process))))
 
 (defvar bb-agent--events-version-checked nil
   "Non-nil once bb-events was found to be new enough.")

@@ -887,6 +887,7 @@
   '((:equal
      (with-temp-buffer
        (bb-agent-thread-mode)
+       (setq bb-agent-thread--connection 'live)
        (bb-agent-timeline-apply
         bb-agent-thread--timeline
         (bb-agent-tests--event
@@ -899,5 +900,232 @@
              (progn (bb-agent-thread-respond) nil)
            (user-error t))))
      t)))
+
+(cort-deftest bb-agent/split-stream-chunks
+  '((:equal (bb-agent--split-lines nil "{\"Type\":\"con")
+            '(nil . "{\"Type\":\"con"))
+    (:equal (bb-agent--split-lines "{\"Type\":\"con" "nected\"}\n\n{\"Type\"")
+            '(("{\"Type\":\"connected\"}" "") . "{\"Type\""))))
+
+(cort-deftest bb-agent/stream-delivers-final-record-before-exit
+  '((:equal
+     (let* ((lines (concat "\ninvalid json\n42\n[{\"Type\":\"array\"}]\n"
+                           "{\"Type\":\"connected\"}\r\n{\"Type\":\"changed\"}"))
+            (bb-agent-events-command
+             (list (or (executable-find "sh") (error "No sh")) "-c"
+                   (concat "printf '%s' " (shell-quote-argument lines))))
+            records
+            (process (bb-agent--start-lines
+                      "bb-agent stream test" nil
+                      (lambda (record) (push (alist-get 'Type record) records))
+                      (lambda (_) (push 'exit records)))))
+       (unwind-protect
+           (progn
+             (bb-agent-tests--wait (lambda () (eq (car records) 'exit)))
+             (list (nreverse records)
+                   (get-buffer " *bb-agent stream test stderr*")
+                   (process-get process 'bb-agent-pending)))
+         (bb-agent--stop-lines process)))
+     '(("connected" "changed" exit) nil nil))))
+
+(cort-deftest bb-agent/explicit-stream-stop-ignores-remaining-records
+  '((:equal
+     (let* ((bb-agent-events-command (list (or (executable-find "sh") (error "No sh"))
+                                          "-c" "exec sleep 60"))
+            records
+            process)
+       (setq process (bb-agent--start-lines
+                      "bb-agent stream stop test" nil
+                      (lambda (record)
+                        (push (alist-get 'Type record) records)
+                        (bb-agent--stop-lines process))
+                      (lambda (_) (push 'exit records))))
+       (unwind-protect
+           (progn
+             (funcall (process-filter process) process "{\"Type\":\"con")
+             (funcall (process-filter process) process "nected\"}\n{\"Type\":\"changed\"}\n")
+             (list records (process-live-p process)
+                   (get-buffer " *bb-agent stream stop test stderr*")))
+         (bb-agent--stop-lines process)))
+     '(("connected") nil nil))))
+
+(cort-deftest bb-agent/reconnect-resumes-from-last-event
+  '((:equal
+     (bb-agent-tests--with-fake dir
+       (bb-agent-tests--write-events dir (list (bb-agent-tests--message 15 "a" "first")))
+       (let ((buffer (bb-agent-thread-open "thr_1")))
+         (with-current-buffer buffer
+           (bb-agent-tests--wait (lambda () bb-agent-thread--loaded))
+           (delete-process bb-agent-thread--process)
+           (bb-agent-tests--wait (lambda () (null bb-agent-thread--process)))
+           (let ((stopped (stringp bb-agent-thread--connection)))
+             (bb-agent-tests--write-events
+              dir (list (bb-agent-tests--message 15 "a" "duplicate")
+                        (bb-agent-tests--message 16 "b" "second")))
+             (bb-agent-thread-reconnect)
+             (bb-agent-tests--wait (lambda () (= 16 (bb-agent-timeline-last-seq bb-agent-thread--timeline))))
+             (list stopped
+                   bb-agent-thread--connection
+                   (mapcar #'bb-agent-item-text
+                           (bb-agent-timeline-item-list bb-agent-thread--timeline))
+                   (and (member "threads follow-events --thread-id thr_1 --after-seq 15"
+                                (bb-agent-tests--calls dir t))
+                        t))))))
+     '(t live ("first" "second") t))))
+
+(cort-deftest bb-agent/stale-approval-revalidated-after-choosing
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-thread-mode)
+       (setq bb-agent-thread--connection 'live
+             bb-agent-thread-id "thr_1")
+       (bb-agent-timeline-apply bb-agent-thread--timeline (bb-agent-tests--approval-event 1 "pending"))
+       (let (calls)
+         (cl-letf (((symbol-function 'bb-agent--run)
+                    (lambda (&rest args) (push args calls) (vow-resolved nil)))
+                   ((symbol-function 'completing-read)
+                    (lambda (&rest _)
+                      (bb-agent-timeline-apply bb-agent-thread--timeline
+                                               (bb-agent-tests--approval-event 2 "resolved"))
+                      "Allow once")))
+           (list (condition-case nil
+                     (progn (bb-agent-thread-respond) nil)
+                   (user-error t))
+                 calls))))
+     '(t nil))))
+
+(cort-deftest bb-agent/approval-disabled-during-disconnect-and-send
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-thread-mode)
+       (setq bb-agent-thread-id "thr_1")
+       (bb-agent-timeline-apply bb-agent-thread--timeline (bb-agent-tests--approval-event 1 "pending"))
+       (let ((attempt (lambda ()
+                        (condition-case nil
+                            (bb-agent-thread--resolve "pint_1" "allow_once")
+                          (user-error 'blocked))))
+             (calls 0))
+         (pcase-let ((`(,promise ,resolve ,_) (vow-with-resolvers)))
+           (cl-letf (((symbol-function 'bb-agent--run)
+                      (lambda (&rest _) (cl-incf calls) promise)))
+             (let ((offline (funcall attempt)))
+               (setq bb-agent-thread--connection 'live)
+               (let* ((first (funcall attempt))
+                      (duplicate (funcall attempt)))
+                 (funcall resolve nil)
+                 (vow-wait first)
+                 (list offline duplicate calls bb-agent-thread--responding)))))))
+     '(blocked blocked 1 nil))))
+
+(cort-deftest bb-agent/temp-text-cleaned-on-command-setup-error
+  '((:equal
+     (let (file)
+       (condition-case nil
+           (bb-agent--with-text-file "temporary text"
+                                     (lambda (path) (setq file path) (error "Failed to start")))
+         (error (list (stringp file) (file-exists-p file)))))
+     '(t nil))))
+
+(cort-deftest bb-agent/edit-restores-draft-on-success-and-cancel
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-compose-mode)
+       (setq bb-agent-compose-thread-id "thr_1")
+       (insert "Draft to keep")
+       (goto-char 4)
+       (bb-agent-compose--set :plan t)
+       (bb-agent-compose-edit "Edit")
+       (bb-agent-compose-cancel-edit)
+       (let ((canceled (list (buffer-string) (point) (bb-agent-compose--get :plan))))
+         ;; Editing a message that begins with a slash isn't a new command.
+         (bb-agent-compose-edit "/handoff as literal text")
+         (let (sent)
+           (cl-letf (((symbol-function 'bb-agent--run)
+                      (lambda (&rest args)
+                        (setq sent (seq-take args 2))
+                        (vow-resolved nil))))
+             (vow-wait (bb-agent-compose-send nil))
+             (list canceled sent (buffer-string) (point)
+                   (bb-agent-compose--get :plan) (bb-agent-compose--get :edit))))))
+     '(("Draft to keep" 4 t) ("thread" "edit-message") "Draft to keep" 4 t nil))))
+
+(cort-deftest bb-agent/sending-narrowed-composer-clears-whole-draft
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-compose-mode)
+       (setq bb-agent-compose-thread-id "thr_1")
+       (insert "One\nTwo\nThree")
+       (narrow-to-region 5 8)
+       (let (sent)
+         (cl-letf (((symbol-function 'bb-agent--run-json)
+                    (lambda (&rest args)
+                      (let ((file (cadr (member "--message-file" args))))
+                        (setq sent (with-temp-buffer (insert-file-contents file) (buffer-string)))
+                        (vow-resolved '((delivery . "sent")))))))
+           (vow-wait (bb-agent-compose-send nil)))
+         (list sent (save-restriction (widen) (buffer-string)))))
+     '("One\nTwo\nThree" ""))))
+
+(cort-deftest bb-agent/spawn-without-id-keeps-draft
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-compose-mode)
+       (setq bb-agent-compose--settings '(:project "project" :machine "machine"))
+       (insert "First prompt")
+       (let (opened)
+         (cl-letf (((symbol-function 'bb-agent--run-json)
+                    (lambda (&rest _) (vow-resolved '((success . t)))))
+                   ((symbol-function 'bb-agent-thread-open)
+                    (lambda (&rest _) (setq opened t))))
+           (vow-wait (bb-agent-compose-send nil))
+           (list (buffer-string) bb-agent-compose--sending opened))))
+     '("First prompt" nil nil))))
+
+(cort-deftest bb-agent/list-filter-matches-literal-title-and-id-on-redraw
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-list-mode)
+       (let ((bb-agent-list-group-by 'none)
+             (bb-agent-list-sort 'updated))
+         (cl-letf (((symbol-function 'bb-agent--projects) #'ignore)
+                   ((symbol-function 'bb-agent--machines) #'ignore))
+           (setq bb-agent-list--threads
+                 '(((id . "one") (title . "Keep [x]") (updatedAt . 1) (hasPendingInteraction . t))
+                   ((id . "two") (title . "Other x") (updatedAt . 2))))
+           (setq bb-agent-list--marked '("one" "two"))
+           (bb-agent-list-redraw)
+           (bb-agent-list-filter "[X]")
+           (let ((title (bb-agent-list--thread-id))
+                 (targets (mapcar (lambda (thread) (alist-get 'id thread)) (bb-agent-list--targets))))
+             (push '((id . "three") (title . "New thread [x]") (updatedAt . 3)) bb-agent-list--threads)
+             (bb-agent-list-redraw)
+             (let ((kept (bb-agent-list--thread-id))
+                   (updated (and (string-search "2/3" (buffer-string)) t)))
+               (bb-agent-list-filter "TWO")
+               (let ((id (bb-agent-list--thread-id)))
+                 (bb-agent-list-filter "not found")
+                 (let ((empty (and (string-search "No matching threads" (buffer-string)) t)))
+                   (bb-agent-list-filter "")
+                   (list title targets kept updated id empty bb-agent-list--filter
+                         (length bb-agent-list--threads)))))))))
+     '("one" ("one") "one" t "two" t nil 3))))
+
+(cort-deftest bb-agent/next-attention-wraps-to-first-row
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-list-mode)
+       (let ((bb-agent-list-group-by 'none)
+             (bb-agent-list-sort 'updated))
+         (cl-letf (((symbol-function 'bb-agent--projects) #'ignore)
+                   ((symbol-function 'bb-agent--machines) #'ignore))
+           (setq bb-agent-list--threads
+                 '(((id . "waiting") (title . "Waiting") (updatedAt . 2) (hasPendingInteraction . t))
+                   ((id . "other") (title . "Other") (updatedAt . 1))))
+           (bb-agent-list-redraw)
+           (goto-char (point-min))
+           (forward-line 1)
+           (bb-agent-list-next-attention)
+           (bb-agent-list--thread-id))))
+     "waiting")))
 
 ;;; bb-agent-tests.el ends here

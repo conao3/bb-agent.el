@@ -60,6 +60,8 @@ The thread list, with pinned threads first and a state mark before each title.  
 
 The mode line shows whether bb-agent.el follows the server (=live=) and how many threads wait.  In a narrow window, the list leaves out the provider, then the machine, then the project, so that the title keeps its room.
 
+Use =F= to show threads whose title or ID contains a literal substring, ignoring case.  The filter stays in place during updates and when switching between active and archived threads.  Submit an empty filter to show every thread again.  Bulk actions apply only to marked threads that match the filter.  For a search that also looks inside messages, use =s= or =/=.  If the event process exits, =g= refreshes the list and starts following again.
+
 | Key           | Action                                                                  |
 |---------------+-------------------------------------------------------------------------|
 | =RET=, =o=    | Open the thread (=o= in the other window)                               |
@@ -72,7 +74,9 @@ The mode line shows whether bb-agent.el follows the server (=live=) and how many
 | =R=, =T=      | Rename; regenerate the title                                            |
 | =D=, =X=      | Archive (or unarchive); delete                                          |
 | =w=           | Copy the thread's link                                                  |
-| =s=, =/=      | Search threads                                                          |
+| =s=, =/=      | Search threads and messages                                             |
+| =F=           | Filter displayed threads by title or ID; empty input clears             |
+| =g=           | Refresh the list and restart following if stopped                       |
 | =A=           | Show or hide archived threads                                           |
 | =O=           | Group by none, project, machine or section                              |
 | =>=           | Move into a section, or a new one                                       |
@@ -111,7 +115,10 @@ A Codex thread whose finished turns fold into =Worked for= rows (the first one u
 | =M=            | Act on the pull request                     |
 | =w=, =R=       | Copy the link; rename                       |
 | =D=, =U=       | Archive; unarchive                          |
+| =g=            | Reconnect from the last event               |
 | =G=            | Load the whole thread again                 |
+
+The timeline stays readable if the connection drops.  Reconnect with =g= to catch up without discarding the loaded timeline; =G= starts over.  Approval and question actions are unavailable while disconnected and are checked again when you submit a choice.
 
 ** Composer
 [[file:images/composer.png]]
@@ -138,7 +145,9 @@ The composer is a text buffer below the thread.  Its header line shows the model
 | =C-c C-e= | Choose the environment (new thread)              |
 | =C-c C-b= | Choose the base branch (new thread)              |
 | =C-c C-z= | Go back to the thread                            |
-| =C-c C-g= | Stop editing a message                           |
+| =C-c C-g= | Stop editing a message and restore the draft      |
+
+Editing your last message temporarily sets aside any unsent draft.  Canceling or successfully sending the edit restores that draft.  A failed send leaves the composer intact, as do changes made while a send was in progress.
 
 The other actions are commands: =bb-agent-list-rename-section=, =bb-agent-list-delete-section=, =bb-agent-list-parent-notifications=, =bb-agent-thread-restore-environment=, =bb-agent-usage= and =bb-agent-updates=.
 

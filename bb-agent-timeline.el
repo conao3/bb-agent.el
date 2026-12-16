@@ -159,15 +159,13 @@ The item records the sequence number of the event being applied."
   "Fold the bb thread EVENT, an alist, into TIMELINE.
 Events at or below the last applied sequence number are ignored, so
 applying the same events twice keeps the timeline unchanged."
-  (let ((seq (alist-get 'seq event))
-        (type (alist-get 'type event))
-        (data (alist-get 'data event))
-        (time (alist-get 'createdAt event))
-        (turn (bb-agent-timeline--get event 'scope 'turnId)))
+  (let* ((seq (alist-get 'seq event))
+         (type (alist-get 'type event))
+         (data (alist-get 'data event))
+         (time (alist-get 'createdAt event))
+         (turn (bb-agent-timeline--get event 'scope 'turnId))
+         (bb-agent-timeline--seq (and (numberp seq) seq)))
     (when (or (not (numberp seq)) (> seq (bb-agent-timeline-last-seq timeline)))
-      (setq bb-agent-timeline--seq (and (numberp seq) seq))
-      (when (numberp seq)
-        (setf (bb-agent-timeline-last-seq timeline) seq))
       (pcase type
         ("client/turn/requested"
          (let ((text (bb-agent-timeline--input-text (alist-get 'input data))))
@@ -275,7 +273,9 @@ applying the same events twice keeps the timeline unchanged."
              (setf (bb-agent-item-data item) data
                    (bb-agent-item-status item) (alist-get 'status data)))))
         ("thread/name/updated"
-         (setf (bb-agent-timeline-title timeline) (alist-get 'threadName data)))))
+         (setf (bb-agent-timeline-title timeline) (alist-get 'threadName data))))
+      (when (numberp seq)
+        (setf (bb-agent-timeline-last-seq timeline) seq)))
     timeline))
 
 (defun bb-agent-timeline--cut (timeline cutoff)

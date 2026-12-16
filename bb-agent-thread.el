@@ -74,6 +74,9 @@
 (defvar-local bb-agent-thread--loaded nil
   "Non-nil once the first events of the thread arrived.")
 
+(defvar-local bb-agent-thread--responding nil
+  "Interaction IDs with a response in flight in this thread.")
+
 (defun bb-agent-thread--buffers (thread-id)
   "Return the live thread buffers that show THREAD-ID."
   (seq-filter (lambda (buffer)
@@ -588,9 +591,13 @@ pull request menu."
     (with-current-buffer buffer
       (pcase (alist-get 'Type record)
         ("event"
-         (setq bb-agent-thread--loaded t)
-         (bb-agent-timeline-apply bb-agent-thread--timeline (alist-get 'Event record))
-         (bb-agent-thread--schedule-redraw))
+         (when-let* ((event (alist-get 'Event record))
+                     ((listp event))
+                     ((integerp (alist-get 'seq event)))
+                     ((stringp (alist-get 'type event))))
+           (bb-agent-timeline-apply bb-agent-thread--timeline event)
+           (setq bb-agent-thread--loaded t)
+           (bb-agent-thread--schedule-redraw)))
         ("connected"
          (setq bb-agent-thread--connection 'live)
          (when (alist-get 'Reconnected record)
@@ -688,8 +695,9 @@ As in the GUI, news while the thread is shown is marked read."
   (format "*bb: %s*" (truncate-string-to-width (or title id) 60 nil nil "…")))
 
 (defun bb-agent-thread--kill ()
-  "Stop following the thread when its buffer is killed."
+  "Stop following the thread when its buffer closes or changes mode."
   (bb-agent--stop-lines bb-agent-thread--process)
+  (setq bb-agent-thread--process nil)
   (bb-agent--cancel-refresh)
   (dolist (timer (list bb-agent-thread--redraw-timer bb-agent-thread--tick-timer))
     (when timer (cancel-timer timer)))
@@ -771,18 +779,45 @@ As in the GUI, news while the thread is shown is marked read."
 
 ;;; Approvals and questions
 
-(defun bb-agent-thread--interaction (id)
-  "Return the interaction alist ID of the current thread."
-  (when-let* ((item (gethash id (bb-agent-timeline-index bb-agent-thread--timeline))))
-    (bb-agent-item-data item)))
+(defun bb-agent-thread--pending-interaction (id action &rest args)
+  "Return pending interaction ID if its ACTION with ARGS is still available.
+Signal a user error instead of acting on a stale card or minibuffer choice."
+  (unless (eq bb-agent-thread--connection 'live)
+    (user-error "The thread is not live; reconnect before answering"))
+  (when (member id bb-agent-thread--responding)
+    (user-error "A response to this request is already being sent"))
+  (let* ((item (gethash id (bb-agent-timeline-index bb-agent-thread--timeline)))
+         (interaction (and item
+                           (eq (bb-agent-item-kind item) 'interaction)
+                           (equal (bb-agent-item-status item) "pending")
+                           (bb-agent-item-data item))))
+    (unless (and interaction
+                 (seq-some (lambda (choice) (equal (cdr choice) (cons action (cons id args))))
+                           (bb-agent-timeline--interaction-actions interaction)))
+      (user-error "This request or action is no longer available"))
+    interaction))
+
+(defun bb-agent-thread--respond-with (id promise done)
+  "Track the response PROMISE for interaction ID and call DONE on success."
+  (let ((buffer (current-buffer)))
+    (push id bb-agent-thread--responding)
+    (bb-agent--action
+     (vow-finally promise
+                  (lambda ()
+                    (when (buffer-live-p buffer)
+                      (with-current-buffer buffer
+                        (setq bb-agent-thread--responding
+                              (delete id bb-agent-thread--responding))))))
+     done)))
 
 (defun bb-agent-thread--resolve (interaction-id decision)
   "Answer the approval INTERACTION-ID of the current thread with DECISION."
   (let* ((id bb-agent-thread-id)
-         (interaction (bb-agent-thread--interaction interaction-id))
+         (interaction (bb-agent-thread--pending-interaction interaction-id 'resolve decision))
          (subject-kind (bb-agent-timeline--get interaction 'payload 'subject 'kind))
          (label (bb-agent-timeline--interaction-title interaction)))
-    (bb-agent--action
+    (bb-agent-thread--respond-with
+     interaction-id
      (cond
       ((equal subject-kind "permission_grant")
        (if (equal decision "deny")
@@ -828,10 +863,13 @@ As in the GUI, news while the thread is shown is marked read."
 (defun bb-agent-thread--answer (interaction-id)
   "Answer the questions of INTERACTION-ID in the current thread."
   (let* ((id bb-agent-thread-id)
-         (interaction (bb-agent-thread--interaction interaction-id))
+         (interaction (bb-agent-thread--pending-interaction interaction-id 'answer))
          (args (mapcan #'bb-agent-thread--read-answer
                        (bb-agent-timeline--get interaction 'payload 'questions))))
-    (bb-agent--action
+    (unless (equal interaction (bb-agent-thread--pending-interaction interaction-id 'answer))
+      (user-error "This question changed while you were answering it"))
+    (bb-agent-thread--respond-with
+     interaction-id
      (apply #'bb-agent--run "thread" "interactions" "answer" interaction-id id args)
      (lambda (_) (message "bb: answered")))))
 
@@ -845,6 +883,8 @@ As in the GUI, news while the thread is shown is marked read."
 (defun bb-agent-thread-respond ()
   "Answer the pending approval or question of the current thread."
   (interactive)
+  (unless (eq bb-agent-thread--connection 'live)
+    (user-error "The thread is not live; reconnect before answering"))
   (let* ((pending (or (bb-agent-timeline-pending-interactions bb-agent-thread--timeline)
                       (user-error "Nothing is waiting for an answer")))
          (item (or (seq-find (lambda (entry)
@@ -857,8 +897,14 @@ As in the GUI, news while the thread is shown is marked read."
         (bb-agent-thread--answer (alist-get 'id interaction))
       (let* ((label (bb-agent-timeline--interaction-title interaction))
              (choice (completing-read (format "%s: " (car (split-string label "\n")))
-                                      (mapcar #'car actions) nil t)))
-        (apply #'bb-agent-thread--timeline-action (cdr (assoc choice actions)))))))
+                                      (mapcar #'car actions) nil t))
+             (action (cdr (assoc choice actions))))
+        (unless action
+          (user-error "No action chosen"))
+        (unless (equal interaction (apply #'bb-agent-thread--pending-interaction
+                                          (cadr action) (car action) (cddr action)))
+          (user-error "This request changed while you were answering it"))
+        (apply #'bb-agent-thread--timeline-action action)))))
 
 
 ;;; Thread actions
@@ -949,14 +995,20 @@ Sending it replaces the message and runs the thread again from there."
   (bb-agent--action (bb-agent--run "thread" "unarchive" (bb-agent-thread--id))
                     (lambda (_) (message "bb: unarchived"))))
 
+(defun bb-agent-thread-reconnect ()
+  "Restart the stream after the last event and refresh the current thread."
+  (interactive)
+  (bb-agent-thread--id)
+  (bb-agent-thread--start (current-buffer))
+  (bb-agent-thread--refresh-meta)
+  (bb-agent-thread-redraw))
+
 (defun bb-agent-thread-reload ()
   "Read the whole thread again."
   (interactive)
   (setq bb-agent-thread--timeline (bb-agent-timeline-create)
         bb-agent-thread--loaded nil)
-  (bb-agent-thread--start (current-buffer))
-  (bb-agent-thread--refresh-meta)
-  (bb-agent-thread-redraw))
+  (bb-agent-thread-reconnect))
 
 
 ;;; Info and diff
@@ -1073,6 +1125,7 @@ Killing the buffer closes the terminal on the server."
   "U" #'bb-agent-thread-unarchive
   "C" #'bb-agent-thread-compact
   "K" #'bb-agent-thread-clear
+  "g" #'bb-agent-thread-reconnect
   "G" #'bb-agent-thread-reload
   "M" #'bb-agent-thread-pull-request
   "x" #'bb-agent-thread-context)
@@ -1088,7 +1141,8 @@ Killing the buffer closes the terminal on the server."
   (setq-local truncate-lines nil)
   (visual-line-mode 1)
   (visual-wrap-prefix-mode 1)
-  (add-hook 'kill-buffer-hook #'bb-agent-thread--kill nil t))
+  (add-hook 'kill-buffer-hook #'bb-agent-thread--kill nil t)
+  (add-hook 'change-major-mode-hook #'bb-agent-thread--kill nil t))
 
 (defun bb-agent-thread-compose ()
   "Go to the composer of the current thread."
@@ -1100,7 +1154,8 @@ Killing the buffer closes the terminal on the server."
 With OTHER-WINDOW, show it in another window, as the GUI's split."
   (interactive (list (read-string "bb thread id: ") current-prefix-arg))
   (bb-agent-check-events-version)
-  (let ((buffer (or (bb-agent-thread-buffer thread-id)
+  (let* ((existing (bb-agent-thread-buffer thread-id))
+         (buffer (or existing
                     (let ((buffer (generate-new-buffer (bb-agent-thread--buffer-name nil thread-id))))
                       (with-current-buffer buffer
                         (bb-agent-thread-mode)
@@ -1110,14 +1165,17 @@ With OTHER-WINDOW, show it in another window, as the GUI's split."
                         (bb-agent-thread-redraw))
                       buffer))))
     (with-current-buffer buffer
-      (setq bb-agent-thread--show-unread nil))
+      (setq bb-agent-thread--show-unread nil)
+      (when (and existing (not (process-live-p bb-agent-thread--process)))
+        (bb-agent-thread-reconnect)))
     (vow-catch
      (vow-then (bb-agent--run-json "thread" "show" thread-id)
                (lambda (meta)
                  (let* ((thread (alist-get 'thread meta))
                         (read (alist-get 'lastReadAt thread))
                         (attention (alist-get 'latestAttentionAt thread)))
-                   (when (buffer-live-p buffer)
+                   (when (and (buffer-live-p buffer)
+                              (equal (buffer-local-value 'bb-agent-thread-id buffer) thread-id))
                      (with-current-buffer buffer
                        (setq bb-agent-timeline-unread-cutoff
                              (and (numberp read) (numberp attention) (< read attention) read)
@@ -1125,9 +1183,9 @@ With OTHER-WINDOW, show it in another window, as the GUI's split."
                                                               'suppressed
                                                             (and bb-agent-timeline-unread-cutoff t))
                              bb-agent-thread--attention attention)
-                       (bb-agent-thread--schedule-redraw))))
-                 (when bb-agent-thread-mark-read
-                   (bb-agent--run "thread" "read" thread-id))))
+                       (bb-agent-thread--schedule-redraw)
+                       (when bb-agent-thread-mark-read
+                         (bb-agent--run "thread" "read" thread-id)))))))
      #'ignore)
     (if other-window
         (pop-to-buffer buffer)

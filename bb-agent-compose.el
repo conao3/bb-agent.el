@@ -65,7 +65,10 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
 :base-branch.")
 
 (defvar-local bb-agent-compose--sending nil
-  "Non-nil while a send from this composer is in flight.")
+  "Unique token of the send in flight in this composer, or nil.")
+
+(defvar-local bb-agent-compose--before-edit nil
+  "Saved draft text, position and choices before editing a sent message.")
 
 (defun bb-agent-compose--get (key)
   "Return the composer setting KEY."
@@ -334,40 +337,62 @@ They are the agent's commands and the GUI's own handoff."
    (when (bb-agent-compose--get :send-at) (list "--send-at" (bb-agent-compose--get :send-at)))
    (bb-agent-compose--file-args)))
 
-(defun bb-agent-compose--sent ()
-  "Clear the composer after a message was sent."
+(defun bb-agent-compose--replace-text (text)
+  "Replace the whole composer with TEXT, even when narrowed."
   (let ((inhibit-read-only t))
-    (erase-buffer))
-  (bb-agent-compose--set :files nil)
-  (bb-agent-compose--set :send-at nil)
-  (bb-agent-compose--set :plan nil)
-  (bb-agent-compose--set :edit nil))
+    (widen)
+    (erase-buffer)
+    (insert text)))
+
+(defun bb-agent-compose--restore-draft ()
+  "Restore the draft saved when entering edit mode."
+  (pcase-let ((`(,text ,position ,settings) bb-agent-compose--before-edit))
+    (bb-agent-compose--replace-text text)
+    (goto-char position)
+    (setq bb-agent-compose--settings settings
+          bb-agent-compose--before-edit nil)
+    (force-mode-line-update)))
+
+(defun bb-agent-compose--sent ()
+  "Clear a sent draft, or restore the draft after sending a message edit."
+  (if bb-agent-compose--before-edit
+      (bb-agent-compose--restore-draft)
+    (bb-agent-compose--replace-text "")
+    (bb-agent-compose--set :files nil)
+    (bb-agent-compose--set :send-at nil)
+    (bb-agent-compose--set :plan nil)
+    (bb-agent-compose--set :edit nil)))
 
 (defun bb-agent-compose--submit (text command done)
   "Send TEXT with COMMAND and call DONE with the result.
 COMMAND receives the temporary text file.  Keep edits made during the
 send.  DONE also receives whether the original composer was cleared."
   (let* ((buffer (current-buffer))
+         (token (list 'send))
          (tick (buffer-chars-modified-tick))
          (settings (copy-tree bb-agent-compose--settings))
          (promise (bb-agent--with-text-file text command)))
-    (setq bb-agent-compose--sending t)
-    (bb-agent--action
-     (vow-finally promise
-                  (lambda ()
-                    (when (buffer-live-p buffer)
-                      (with-current-buffer buffer
-                        (setq bb-agent-compose--sending nil)))))
-     (lambda (output)
-       (let ((cleared
-              (when (buffer-live-p buffer)
-                (with-current-buffer buffer
-                  (when (and (derived-mode-p 'bb-agent-compose-mode)
-                             (= tick (buffer-chars-modified-tick))
-                             (equal settings bb-agent-compose--settings))
-                    (bb-agent-compose--sent)
-                    t)))))
-         (funcall done output cleared))))))
+    (setq bb-agent-compose--sending token)
+    (vow-catch
+     (vow-finally
+      (vow-then
+       promise
+       (lambda (output)
+         (let ((cleared
+                (when (buffer-live-p buffer)
+                  (with-current-buffer buffer
+                    (when (and (eq token bb-agent-compose--sending)
+                               (= tick (buffer-chars-modified-tick))
+                               (equal settings bb-agent-compose--settings))
+                      (bb-agent-compose--sent)
+                      t)))))
+           (funcall done output cleared))))
+      (lambda ()
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (when (eq token bb-agent-compose--sending)
+              (setq bb-agent-compose--sending nil))))))
+     #'bb-agent--report)))
 
 (defun bb-agent-compose-send (steer)
   "Send the message.
@@ -384,8 +409,6 @@ STEER (\\[universal-argument]) it steers the running turn, as
     (cond
      ((null bb-agent-compose-thread-id)
       (bb-agent-compose--spawn text))
-     ((string-match "\\`/handoff\\(?:[ \t\n]+\\|\\'\\)" text)
-      (bb-agent-compose--handoff (substring text (match-end 0))))
      ((bb-agent-compose--get :edit)
       (let ((id bb-agent-compose-thread-id))
         (message "bb: editing the message...")
@@ -394,6 +417,8 @@ STEER (\\[universal-argument]) it steers the running turn, as
          (lambda (_output _cleared)
            (bb-agent-thread-show-latest id)
            (message "bb: message edited")))))
+     ((string-match "\\`/handoff\\(?:[ \t\n]+\\|\\'\\)" text)
+      (bb-agent-compose--handoff (substring text (match-end 0))))
      (t
       (let* ((id bb-agent-compose-thread-id)
              (running (bb-agent-thread-running-p id))
@@ -415,20 +440,31 @@ STEER (\\[universal-argument]) it steers the running turn, as
   "Put TEXT, the thread's last message, in the composer to edit it.
 Sending the composer then replaces that message and runs the thread
 again from there."
+  (when bb-agent-compose--sending
+    (user-error "Wait until the current message is sent"))
+  (when (bb-agent-compose--get :edit)
+    (user-error "Send or cancel the current edit first"))
+  (setq bb-agent-compose--before-edit
+        (list (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))
+              (point) (copy-tree bb-agent-compose--settings)))
   (bb-agent-compose--set :edit t)
-  (let ((inhibit-read-only t))
-    (erase-buffer)
-    (insert text))
-  (goto-char (point-max))
-  (force-mode-line-update))
+  (bb-agent-compose--replace-text text))
 
 (defun bb-agent-compose-cancel-edit ()
-  "Stop editing the last message and empty the composer."
+  "Stop editing the last message and restore the previous draft."
   (interactive)
   (unless (bb-agent-compose--get :edit)
     (user-error "Not editing a message"))
-  (bb-agent-compose--sent)
-  (force-mode-line-update))
+  (bb-agent-compose--restore-draft))
+
+(defun bb-agent-compose--spawn-id (file args)
+  "Send the prompt FILE with ARGS and return a vow for the new thread ID."
+  (vow-then (apply #'bb-agent--run-json "thread" "spawn" "--prompt-file" file args)
+            (lambda (output)
+              (let ((id (or (alist-get 'id output) (alist-get 'id (alist-get 'thread output)))))
+                (unless (and (stringp id) (not (string-blank-p id)))
+                  (error "No new thread ID returned by bb; check the thread list before retrying"))
+                id))))
 
 (defun bb-agent-compose--spawn (text)
   "Start a new thread with the prompt TEXT from the composer's choices."
@@ -447,22 +483,21 @@ again from there."
                 (when (bb-agent-compose--get :provider) (list "--provider" (bb-agent-compose--get :provider)))
                 (bb-agent-compose--execution-args))))
     (bb-agent-compose--submit
-     text (lambda (file) (apply #'bb-agent--run-json "thread" "spawn" "--prompt-file" file args))
-     (lambda (output cleared)
-       (let ((id (or (alist-get 'id output) (alist-get 'id (alist-get 'thread output)))))
-         (when (and cleared (buffer-live-p buffer))
-           (let ((window (get-buffer-window buffer)))
-             (kill-buffer buffer)
-             (when (window-live-p window)
-               (select-window window))))
-         (bb-agent-thread-open id))))))
+     text (lambda (file) (bb-agent-compose--spawn-id file args))
+     (lambda (id cleared)
+       (when (and cleared (buffer-live-p buffer))
+         (let ((window (get-buffer-window buffer)))
+           (kill-buffer buffer)
+           (when (window-live-p window)
+             (select-window window))))
+       (bb-agent-thread-open id)))))
 
 (defun bb-agent-compose--handoff (follow-up)
   "Hand the composer's thread off to a new thread, then send FOLLOW-UP there.
 The new thread works in the same environment, section and parent, with
 the prompt the GUI's Handoff writes: Continue from @thread:ID."
   (let* ((source bb-agent-compose-thread-id)
-         (meta (buffer-local-value 'bb-agent-thread--meta (bb-agent-thread-buffer source)))
+         (meta (bb-agent-compose--thread-meta))
          (thread (alist-get 'thread meta))
          (environment (alist-get 'environment meta))
          (execution (bb-agent-compose--thread-execution))
@@ -486,11 +521,12 @@ the prompt the GUI's Handoff writes: Continue from @thread:ID."
     (unless (and (alist-get 'projectId thread) (alist-get 'id environment))
       (user-error "Wait until the thread has loaded, then hand it off"))
     (bb-agent-compose--submit
-     prompt (lambda (file) (apply #'bb-agent--run-json "thread" "spawn" "--prompt-file" file args))
-     (lambda (output _cleared)
-       (when-let* ((window (get-buffer-window (bb-agent-thread-buffer source))))
+     prompt (lambda (file) (bb-agent-compose--spawn-id file args))
+     (lambda (id _cleared)
+       (when-let* ((thread-buffer (bb-agent-thread-buffer source))
+                   (window (get-buffer-window thread-buffer)))
          (select-window window))
-       (bb-agent-thread-open (or (alist-get 'id output) (alist-get 'id (alist-get 'thread output))))))))
+       (bb-agent-thread-open id)))))
 
 (defun bb-agent-compose-stop ()
   "Stop the turn that the composer's thread runs."

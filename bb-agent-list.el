@@ -58,6 +58,9 @@
 (defvar-local bb-agent-list--threads nil
   "Threads that the list shows, as parsed from the bb CLI.")
 
+(defvar-local bb-agent-list--filter nil
+  "Literal title or ID substring restricting the displayed rows, or nil.")
+
 (defvar-local bb-agent-list--archived nil
   "Non-nil when the list shows archived threads.")
 
@@ -137,6 +140,14 @@
   "Return the title of THREAD."
   (or (alist-get 'title thread) (alist-get 'titleFallback thread) (alist-get 'id thread)))
 
+(defun bb-agent-list--matches-filter-p (thread)
+  "Return non-nil if THREAD matches the local list filter."
+  (or (null bb-agent-list--filter)
+      (let ((case-fold-search t)
+            (pattern (regexp-quote bb-agent-list--filter)))
+        (or (string-match-p pattern (bb-agent-list--title thread))
+            (string-match-p pattern (alist-get 'id thread))))))
+
 (defun bb-agent-list--sorted (threads)
   "Return THREADS in the list's order."
   (let ((key (pcase bb-agent-list-sort
@@ -154,7 +165,7 @@
     ('project (if (alist-get 'projectId thread)
                   (bb-agent--name-of (alist-get 'projectId thread) projects)
                 "No project"))
-    ('machine (bb-agent--name-of (alist-get 'environmentHostId thread) machines))
+    ('machine (or (bb-agent--name-of (alist-get 'environmentHostId thread) machines) "No machine"))
     ('section (if (alist-get 'sectionId thread)
                   (bb-agent--name-of (alist-get 'sectionId thread) (bb-agent-list--sections))
                 "Threads"))
@@ -287,13 +298,18 @@ so that the title keeps 30 columns."
          (line (line-number-at-pos))
          (projects (bb-agent-list--known "project" bb-agent-list--threads 'projectId #'bb-agent--projects))
          (machines (bb-agent-list--known "machine" bb-agent-list--threads 'environmentHostId #'bb-agent--machines))
-         (threads (bb-agent-list--sorted bb-agent-list--threads))
+         (threads (bb-agent-list--sorted
+                   (seq-filter #'bb-agent-list--matches-filter-p bb-agent-list--threads)))
          (pinned (seq-filter (lambda (thread) (alist-get 'pinnedAt thread)) threads))
          (rest (seq-remove (lambda (thread) (alist-get 'pinnedAt thread)) threads))
          (inhibit-read-only t))
     (erase-buffer)
     (when bb-agent-list--archived
       (insert (propertize "Archived threads\n" 'face 'bb-agent-list-group)))
+    (when bb-agent-list--filter
+      (insert (propertize (format "Filter: %s (%d/%d)\n" bb-agent-list--filter
+                                  (length threads) (length bb-agent-list--threads))
+                          'face 'bb-agent-list-group)))
     (when pinned
       (when (bb-agent-list--insert-heading "Pinned" (length pinned))
         (bb-agent-list--insert-threads pinned projects machines)))
@@ -314,7 +330,9 @@ so that the title keeps 30 columns."
           (when (bb-agent-list--insert-heading (car group) (length (cdr group)))
             (bb-agent-list--insert-threads (nreverse (cdr group)) projects machines)))))
     (when (null threads)
-      (insert (propertize (if bb-agent-list--archived "No archived threads.\n" "No threads.  Press + to start one.\n")
+      (insert (propertize (cond (bb-agent-list--filter "No matching threads.  Press F to change or clear the filter.\n")
+                                (bb-agent-list--archived "No archived threads.\n")
+                                (t "No threads.  Press + to start one.\n"))
                           'face 'shadow)))
     (goto-char (point-min))
     (let ((found (or (and thread-at-point (text-property-search-forward 'bb-agent-thread thread-at-point t))
@@ -326,10 +344,13 @@ so that the title keeps 30 columns."
   (let* ((archived bb-agent-list--requested-archived)
          (threads (vow-await (apply #'bb-agent--run-json "thread" "list"
                                     (when archived '("--archived"))))))
-    (when (eq archived bb-agent-list--requested-archived)
+    (when (and (derived-mode-p 'bb-agent-list-mode)
+               (eq archived bb-agent-list--requested-archived))
       (let ((switched (not (eq archived bb-agent-list--archived))))
         (setq bb-agent-list--threads threads
               bb-agent-list--archived archived)
+        (when switched
+          (setq bb-agent-list--marked nil))
         (bb-agent-list-redraw)
         (when switched
           (goto-char (point-min))
@@ -561,9 +582,11 @@ MODE defaults to `special-mode'."
   (interactive)
   (unless (bb-agent-list--move -1) (message "No earlier threads")))
 
-(defun bb-agent-list--next-attention-from (position)
-  "Return the start of the first row after POSITION that needs the user, or nil."
-  (let ((position (next-single-property-change position 'bb-agent-thread))
+(defun bb-agent-list--next-attention-from (position &optional include-position)
+  "Find the next row after POSITION that needs the user, or return nil.
+With INCLUDE-POSITION, check the row at POSITION first."
+  (let ((position (if include-position position
+                    (next-single-property-change position 'bb-agent-thread)))
         found)
     (while (and position (not found))
       (let* ((id (get-text-property position 'bb-agent-thread))
@@ -579,7 +602,7 @@ MODE defaults to `special-mode'."
 After the last one, start again from the top."
   (interactive)
   (let ((found (or (bb-agent-list--next-attention-from (line-end-position))
-                   (bb-agent-list--next-attention-from (point-min)))))
+                   (bb-agent-list--next-attention-from (point-min) t))))
     (if found (goto-char found) (message "Nothing needs you"))))
 
 (defun bb-agent-list--act (vow done-message)
@@ -590,9 +613,13 @@ After the last one, start again from the top."
                             (bb-agent--schedule-refresh buffer)))))
 
 (defun bb-agent-list--targets ()
-  "Return the marked threads, or else the thread on the current line."
-  (or (seq-filter (lambda (thread) (member (alist-get 'id thread) bb-agent-list--marked))
+  "Return marked threads matching the filter, or the thread at point."
+  (or (seq-filter (lambda (thread)
+                    (and (member (alist-get 'id thread) bb-agent-list--marked)
+                         (bb-agent-list--matches-filter-p thread)))
                   bb-agent-list--threads)
+      (when (and bb-agent-list--filter bb-agent-list--marked)
+        (user-error "No marked threads match the current filter"))
       (when-let* ((thread (bb-agent-list--thread))) (list thread))
       (user-error "No thread on this line")))
 
@@ -781,6 +808,25 @@ VALUE is auto, stuck or off, as the GUI's Notify parent menu."
           (accept-process-output nil 0.1)))
       (bb-agent-thread-respond))))
 
+(defun bb-agent-list-filter (query)
+  "Show only rows whose title or thread ID contains QUERY.
+Matching ignores case.  An empty QUERY clears the filter."
+  (interactive (list (read-string "Filter by title or ID (empty clears): "
+                                  bb-agent-list--filter)))
+  (setq bb-agent-list--filter (unless (string-blank-p query) (string-trim query)))
+  (let ((id (get-text-property (point) 'bb-agent-thread)))
+    (bb-agent-list-redraw)
+    (unless (and id (equal id (get-text-property (point) 'bb-agent-thread)))
+      (goto-char (point-min))
+      (when-let* ((first (text-property-search-forward 'bb-agent-thread)))
+        (goto-char (prop-match-beginning first))))))
+
+(defun bb-agent-list-refresh ()
+  "Refresh the thread list, restarting its event stream if it has exited."
+  (interactive)
+  (bb-agent-list-events-start)
+  (bb-agent--refresh-now (current-buffer)))
+
 (defun bb-agent-list-toggle-archived ()
   "Show archived threads, or the active ones again."
   (interactive)
@@ -867,6 +913,8 @@ Choosing the current order again reverses it, as the GUI's menu does."
   "w" #'bb-agent-list-copy-link
   "s" #'bb-agent-list-search
   "/" #'bb-agent-list-search
+  "F" #'bb-agent-list-filter
+  "g" #'bb-agent-list-refresh
   "A" #'bb-agent-list-toggle-archived
   "O" #'bb-agent-list-choose-group
   "S" #'bb-agent-list-choose-sort
@@ -889,11 +937,12 @@ Choosing the current order again reverses it, as the GUI's menu does."
   "Major mode that lists bb threads and follows their changes.
 \\{bb-agent-list-mode-map}"
   (setq-local bb-agent--refresh-function #'bb-agent-list--refresh)
-  (setq-local revert-buffer-function (lambda (&rest _) (bb-agent--refresh-now (current-buffer))))
+  (setq-local revert-buffer-function (lambda (&rest _) (bb-agent-list-refresh)))
   (setq-local mode-line-process '(:eval (bb-agent-list--mode-line)))
   (setq-local truncate-lines t)
   (add-hook 'window-size-change-functions #'bb-agent-list--window-resized nil t)
-  (add-hook 'kill-buffer-hook #'bb-agent-list--kill nil t))
+  (add-hook 'kill-buffer-hook #'bb-agent-list--kill nil t)
+  (add-hook 'change-major-mode-hook #'bb-agent-list--kill nil t))
 
 (defun bb-agent-list ()
   "List the bb threads and follow their changes."
