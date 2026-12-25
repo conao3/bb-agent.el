@@ -101,7 +101,8 @@ Keys: :provider :model :model-name :reasoning :permission :plan :fast
 
 (defun bb-agent-compose--header-items ()
   "Return the composer's header items as (FULL . SHORT) pairs.
-SHORT is the item in a narrow window, or nil to leave it out."
+SHORT is the item in a narrow window, or nil to leave it out.
+Redisplay calls this, so names come from the cache only."
   (let ((new (null bb-agent-compose-thread-id))
         (edit (bb-agent-compose--get :edit)))
     (cl-flet ((labeled (label value) (cons (format "%s: %s" label value) value))
@@ -113,12 +114,13 @@ SHORT is the item in a narrow window, or nil to leave it out."
                (cons title (and edit title)))
              (when new
                (labeled "project" (if (bb-agent-compose--get :project)
-                                      (bb-agent--name-of (bb-agent-compose--get :project) (bb-agent--projects))
+                                      (bb-agent--name-of (bb-agent-compose--get :project)
+                                                         (bb-agent--cache-peek "project" "list"))
                                     "choose with C-c C-o")))
              (when new (labeled "machine" (bb-agent--short-machine
                                            (bb-agent-compose--get :machine)
                                            (mapcar (lambda (machine) (alist-get 'name machine))
-                                                   (bb-agent--machines)))))
+                                                   (bb-agent--cache-peek "machine" "list")))))
              (when (and new (bb-agent-compose--get :project))
                (labeled "env" (pcase (bb-agent-compose--get :environment)
                                 ('worktree "worktree") (_ "checkout"))))
@@ -641,10 +643,12 @@ Choose its project, machine and model, write the prompt, and send it."
   (let ((buffer (get-buffer-create "*bb new thread*")))
     (with-current-buffer buffer
       (unless (derived-mode-p 'bb-agent-compose-mode)
-        (bb-agent-compose-mode)
-        (setq bb-agent-compose-thread-id nil)
-        (bb-agent-compose--set :machine (bb-agent--local-machine))
-        (bb-agent-compose--set :environment 'checkout)))
+        ;; Without the machines, the next call sets up the composer again.
+        (let ((machine (bb-agent--local-machine)))
+          (bb-agent-compose-mode)
+          (setq bb-agent-compose-thread-id nil)
+          (bb-agent-compose--set :machine machine)
+          (bb-agent-compose--set :environment 'checkout))))
     (pop-to-buffer buffer)
     (message "%s" (substitute-command-keys
                    "Project \\[bb-agent-compose-choose-project], machine \\[bb-agent-compose-choose-machine], environment \\[bb-agent-compose-choose-environment], model \\[bb-agent-compose-choose-model]; start with \\[bb-agent-compose-send]"))))

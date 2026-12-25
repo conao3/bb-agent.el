@@ -118,7 +118,7 @@ A Codex thread whose finished turns fold into =Worked for= rows (the first one u
 | =g=            | Reconnect from the last event               |
 | =G=            | Load the whole thread again                 |
 
-The timeline stays readable if the connection drops.  Reconnect with =g= to catch up without discarding the loaded timeline; =G= starts over.  Approval and question actions are unavailable while disconnected and are checked again when you submit a choice.
+The timeline stays readable if the connection drops.  Reconnect with =g= to catch up without discarding the loaded timeline; =G= starts over.  Approval and question actions are unavailable while disconnected and are checked again when you submit a choice.  A question needs an answer before it is sent.  Separate several choices with commas, or with the separator that the prompt names when an option contains a comma.
 
 ** Composer
 [[file:images/composer.png]]

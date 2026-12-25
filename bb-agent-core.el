@@ -91,6 +91,13 @@ as `Type', `Entity', `Id', `Changes' and `Metadata'."
                      (append (cdr bb-agent-events-command) args))
               (lambda (output) (bb-agent--parse-json (string-trim output))))))
 
+(defun bb-agent--stderr-error-line (text)
+  "Return the first \"Error:\" line of TEXT without its prefix and HTTP status.
+Return nil when TEXT has no such line."
+  (when-let* ((line (seq-find (lambda (line) (string-prefix-p "Error:" line))
+                              (split-string text "\n" t))))
+    (replace-regexp-in-string "\\`Error: *\\(?:HTTP [0-9]+: *\\)?" "" (string-trim line))))
+
 (defun bb-agent--error-message (reason)
   "Return a one-line message for the rejection REASON of a command.
 When the command printed an \"Error:\" line, the message is that
@@ -99,11 +106,9 @@ line without its prefix and HTTP status."
     (`(vow-process-failed ,command ,_status ,code ,stderr)
      (let* ((name (string-join (seq-take command 3) " "))
             (lines (split-string (string-trim (or stderr "")) "\n" t))
-            (error-line (seq-find (lambda (line) (string-prefix-p "Error:" line)) lines)))
+            (error-line (bb-agent--stderr-error-line (or stderr ""))))
        (if error-line
-           (format "%s: %s" name
-                   (replace-regexp-in-string "\\`Error: *\\(?:HTTP [0-9]+: *\\)?" ""
-                                             (string-trim error-line)))
+           (format "%s: %s" name error-line)
          (format "%s exited with %s: %s" name code (string-trim (or (car lines) ""))))))
     (`(,symbol . ,data) (error-message-string (cons symbol data)))
     (_ (format "%S" reason))))
@@ -163,46 +168,69 @@ and REST is the text after the last newline."
 (defun bb-agent--start-lines (name args on-record on-exit)
   "Run bb-events with ARGS as process NAME and call ON-RECORD per line.
 ON-RECORD receives each record as an alist.  ON-EXIT receives the
-status text after the last record, except on an explicit stop.
+status text after the last record, with the error that bb-events
+printed, except on an explicit stop.
 Return the process or a string that explains why it could not start."
   (let ((stderr (generate-new-buffer (format " *%s stderr*" name))))
     (condition-case err
-        (let ((default-directory (bb-agent--local-directory)))
-          (make-process
-           :name name
-           :command (append bb-agent-events-command args)
-           :buffer nil
-           :stderr stderr
-           :coding 'utf-8-unix
-           :connection-type 'pipe
-           :noquery t
-           :filter
-           (lambda (process chunk)
-             (unless (process-get process 'bb-agent-stopping)
-               (let ((split (bb-agent--split-lines (process-get process 'bb-agent-pending) chunk)))
-                 ;; Update the carry first: a callback may run a recursive read.
-                 (process-put process 'bb-agent-pending (cdr split))
-                 (dolist (line (car split))
-                   (unless (process-get process 'bb-agent-stopping)
-                     (bb-agent--dispatch-line line on-record))))))
-           :sentinel
-           (lambda (process event)
-             (unless (or (process-live-p process) (process-get process 'bb-agent-exited))
-               (process-put process 'bb-agent-exited t)
-               (unwind-protect
-                   (when-let* ((tail (process-get process 'bb-agent-pending)))
-                     ;; A complete last record may be missing its newline.
-                     (unless (process-get process 'bb-agent-stopping)
-                       (bb-agent--dispatch-line tail on-record)))
-                 (process-put process 'bb-agent-pending nil)
-                 (bb-agent--kill-stderr stderr)
-                 (unless (process-get process 'bb-agent-stopping)
-                   (funcall on-exit (string-trim event))))))))
+        (let* ((default-directory (bb-agent--local-directory))
+               (process (make-process
+                         :name name
+                         :command (append bb-agent-events-command args)
+                         :buffer nil
+                         :stderr stderr
+                         :coding 'utf-8-unix
+                         :connection-type 'pipe
+                         :noquery t
+                         :filter
+                         (lambda (process chunk)
+                           (unless (process-get process 'bb-agent-stopping)
+                             (let ((split (bb-agent--split-lines (process-get process 'bb-agent-pending) chunk)))
+                               ;; Update the carry first: a callback may run a recursive read.
+                               (process-put process 'bb-agent-pending (cdr split))
+                               (dolist (line (car split))
+                                 (unless (process-get process 'bb-agent-stopping)
+                                   (bb-agent--dispatch-line line on-record))))))
+                         :sentinel
+                         (lambda (process event)
+                           (unless (or (process-live-p process) (process-get process 'bb-agent-exited))
+                             (process-put process 'bb-agent-exited t)
+                             (unwind-protect
+                                 (when-let* ((tail (process-get process 'bb-agent-pending)))
+                                   ;; A complete last record may be missing its newline.
+                                   (unless (process-get process 'bb-agent-stopping)
+                                     (bb-agent--dispatch-line tail on-record)))
+                               (process-put process 'bb-agent-pending nil)
+                               (let* ((stopping (process-get process 'bb-agent-stopping))
+                                      (reason (unless stopping (bb-agent--stderr-reason stderr))))
+                                 (bb-agent--kill-stderr stderr)
+                                 (unless stopping
+                                   (funcall on-exit (concat (string-trim event)
+                                                            (when reason (concat ": " reason))))))))))))
+          ;; The default sentinel writes its own line into the buffer.
+          (when-let* ((pipe (get-buffer-process stderr)))
+            (set-process-sentinel pipe #'ignore))
+          process)
       ((error quit)
        (bb-agent--kill-stderr stderr)
        (if (eq (car err) 'quit)
            (signal (car err) (cdr err))
          (format "%s: %s" (car bb-agent-events-command) (error-message-string err)))))))
+
+(defun bb-agent--stderr-reason (buffer)
+  "Return the error line in the stderr BUFFER of an exited process, or nil.
+Without an \"Error:\" line, it is the first line that is not blank."
+  (when (buffer-live-p buffer)
+    (when-let* ((pipe (get-buffer-process buffer)))
+      ;; A child that still holds the pipe must not keep Emacs waiting.
+      (cl-loop repeat 100
+               while (and (process-live-p pipe) (accept-process-output pipe 0.1 nil 1))))
+    (when (buffer-live-p buffer)
+      (let ((text (string-trim (with-current-buffer buffer (buffer-string)))))
+        (unless (string-empty-p text)
+          (truncate-string-to-width (or (bb-agent--stderr-error-line text)
+                                        (car (split-string text "\n")))
+                                    200 nil nil "…"))))))
 
 (defun bb-agent--kill-stderr (buffer)
   "Dispose of the event process's stderr BUFFER and pipe."
@@ -320,6 +348,10 @@ The call waits for the CLI, so use it in interactive commands only."
   (or (gethash args bb-agent--cache)
       (puthash args (vow-wait (apply #'bb-agent--run-json args)) bb-agent--cache)))
 
+(defun bb-agent--cache-peek (&rest args)
+  "Return the cached output of the bb CLI ARGS, or nil, without running it."
+  (gethash args bb-agent--cache))
+
 (defun bb-agent-clear-cache ()
   "Forget the cached projects, machines and providers."
   (interactive)
@@ -372,9 +404,18 @@ machines named team-a and team-b show as a and b."
       "http://127.0.0.1:38886"))
 
 (defun bb-agent--thread-url (thread)
-  "Return the GUI's link to THREAD, an alist from `bb thread show'."
-  (format "%s/projects/%s/threads/%s" (string-trim-right (bb-agent--server-url) "/")
-          (alist-get 'projectId thread) (alist-get 'id thread)))
+  "Return the GUI's link to THREAD, an alist from `bb thread show'.
+Return nil when the project of THREAD is not known."
+  (when-let* ((project (alist-get 'projectId thread)))
+    (format "%s/projects/%s/threads/%s" (string-trim-right (bb-agent--server-url) "/")
+            project (alist-get 'id thread))))
+
+(defun bb-agent--copy-thread-url (thread)
+  "Copy the GUI's link to THREAD, or signal an error when it has none."
+  (let ((url (or (bb-agent--thread-url thread)
+                 (user-error "No link: the project of this thread is not known"))))
+    (kill-new url)
+    (message "Copied %s" url)))
 
 (provide 'bb-agent-core)
 

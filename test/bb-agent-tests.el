@@ -1128,4 +1128,227 @@
            (bb-agent-list--thread-id))))
      "waiting")))
 
+(defun bb-agent-tests--answer (question &rest inputs)
+  "Answer QUESTION with the minibuffer INPUTS; return the call or `rejected'."
+  (with-temp-buffer
+    (bb-agent-thread-mode)
+    (setq bb-agent-thread--connection 'live
+          bb-agent-thread-id "thr_1")
+    (bb-agent-timeline-apply
+     bb-agent-thread--timeline
+     (bb-agent-tests--event
+      1 "system/interaction/lifecycle"
+      `((interaction . ((id . "pint_1") (status . "pending")
+                        (payload . ((kind . "user_question") (questions . (,question)))))))))
+    (let (call)
+      (cl-letf (((symbol-function 'bb-agent--run)
+                 (lambda (&rest args) (setq call args) (vow-resolved nil)))
+                ((symbol-function 'read-from-minibuffer)
+                 (lambda (&rest _) (or (pop inputs) (error "No more input"))))
+                ((symbol-function 'read-string)
+                 (lambda (&rest _) (or (pop inputs) (error "No more input")))))
+        (condition-case nil
+            (progn (vow-wait (bb-agent-thread--answer "pint_1")) (nthcdr 5 call))
+          (user-error (if call 'sent 'rejected)))))))
+
+(cort-deftest bb-agent/answer-requires-a-choice
+  (let ((single '((id . "q1") (prompt . "Which?") (allowFreeText . t)
+                  (options . (((value . "v1") (label . "Red")) ((value . "v2") (label . "Blue"))))))
+        (multiple '((id . "q1") (prompt . "Which?") (multiSelect . t)
+                    (options . (((value . "v1") (label . "Red")) ((value . "v2") (label . "Blue"))))))
+        (text '((id . "q1") (prompt . "Why?"))))
+    `((:equal (bb-agent-tests--answer ',single "") 'rejected)
+      (:equal (bb-agent-tests--answer ',single "Blue") '("--choice" "q1=v2"))
+      (:equal (bb-agent-tests--answer ',single "Other…" " ") 'rejected)
+      (:equal (bb-agent-tests--answer ',single "Other…" "Green") '("--text" "q1=Green"))
+      (:equal (bb-agent-tests--answer ',multiple "") 'rejected)
+      (:equal (bb-agent-tests--answer ',multiple "Red,Blue") '("--choice" "q1=v1" "--choice" "q1=v2"))
+      (:equal (bb-agent-tests--answer ',text "") 'rejected)
+      (:equal (bb-agent-tests--answer ',text "Because") '("--text" "q1=Because")))))
+
+(cort-deftest bb-agent/answer-chooses-labels-that-contain-commas
+  '((:equal
+     (bb-agent-tests--answer
+      '((id . "q1") (prompt . "Which?") (multiSelect . t)
+        (options . (((value . "v1") (label . "Yes, always")) ((value . "v2") (label . "No")))))
+      "Yes, always; No")
+     '("--choice" "q1=v1" "--choice" "q1=v2"))))
+
+(cort-deftest bb-agent/list-respond-waits-for-the-whole-history
+  '((:equal
+     (bb-agent-tests--with-fake dir
+       (bb-agent-tests--write-events dir (list (bb-agent-tests--message 1 "a" "first")))
+       (with-temp-file (expand-file-name "late.ndjson" dir)
+         (insert (json-encode `((Type . "event") (Event . ,(bb-agent-tests--approval-event 2 "pending")))) "\n"))
+       (with-temp-file (expand-file-name "events" dir)
+         (insert "#!/bin/sh\ncase \"$1\" in\n--version) echo 0.3.0 ;;\n"
+                 "threads) echo '{\"Type\":\"connected\"}'; cat \"$BB_FAKE_DIR/events.ndjson\"\n"
+                 "sleep 0.5; cat \"$BB_FAKE_DIR/late.ndjson\"; exec sleep 60 ;;\n"
+                 "*) exec sleep 60 ;;\nesac\n"))
+       (let ((bb-agent-events-command (list "sh" (expand-file-name "events" dir))))
+         (with-temp-buffer
+           (bb-agent-list-mode)
+           (setq bb-agent-list--threads '(((id . "thr_1") (title . "One") (hasPendingInteraction . t))))
+           (let ((inhibit-read-only t))
+             (insert (propertize "One\n" 'bb-agent-thread "thr_1")))
+           (goto-char (point-min))
+           (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "Allow once")))
+             (condition-case err
+                 (progn (bb-agent-list-respond)
+                        (bb-agent-tests--wait
+                         (lambda () (and (member "thread interactions approve pint_1 thr_1"
+                                                 (bb-agent-tests--calls dir))
+                                         'answered))))
+               (user-error (error-message-string err)))))))
+     'answered)))
+
+(cort-deftest bb-agent/list-respond-stops-waiting-when-the-stream-fails
+  '((:equal
+     (bb-agent-tests--with-fake dir
+       (let ((bb-agent-events-command
+              '("sh" "-c" "[ \"$1\" = --version ] && echo 0.3.0" "sh"))
+             (start (float-time)))
+         (with-temp-buffer
+           (bb-agent-list-mode)
+           (setq bb-agent-list--threads '(((id . "thr_1") (title . "One") (hasPendingInteraction . t))))
+           (let ((inhibit-read-only t))
+             (insert (propertize "One\n" 'bb-agent-thread "thr_1")))
+           (goto-char (point-min))
+           (list (condition-case nil (progn (bb-agent-list-respond) nil) (user-error 'refused))
+                 (< (- (float-time) start) 5)))))
+     '(refused t))))
+
+(cort-deftest bb-agent/stream-exit-reports-stderr
+  '((:equal
+     (let* ((bb-agent-events-command
+             '("sh" "-c" "echo 'loading' >&2; echo 'Error: no route to server' >&2; exit 3"))
+            status
+            (process (bb-agent--start-lines "bb-agent stderr test" nil #'ignore
+                                            (lambda (text) (setq status text)))))
+       (unwind-protect
+           (progn (bb-agent-tests--wait (lambda () status))
+                  (list (and (string-search "code 3" status) t)
+                        (and (string-search "no route to server" status) t)
+                        (get-buffer " *bb-agent stderr test stderr*")))
+         (bb-agent--stop-lines process)))
+     '(t t nil))))
+
+(cort-deftest bb-agent/list-mode-line-shows-a-percent-sign-literally
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-list-mode)
+       (let ((bb-agent-list--events-state "stopped: 100%b"))
+         ;; `format-mode-line' returns an empty string in batch Emacs.
+         (and (string-search "100%%b" (eval (cadr mode-line-process) t)) t)))
+     t)))
+
+(cort-deftest bb-agent/failed-refresh-keeps-queue-and-context
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-thread-mode)
+       (setq bb-agent-thread-id "thr_1"
+             bb-agent-thread--queue '(((id . "qmsg_1")))
+             bb-agent-thread--context '(10 . 100))
+       (cl-letf (((symbol-function 'bb-agent--run-json)
+                  (lambda (&rest args)
+                    (if (equal (seq-take args 2) '("thread" "show"))
+                        (vow-resolved '((thread . ((id . "thr_1") (title . "One")))))
+                      (vow-rejected '(error "offline"))))))
+         (vow-wait (bb-agent-thread--fetch-meta))
+         (let ((kept (list bb-agent-thread--queue bb-agent-thread--context)))
+           (cl-letf (((symbol-function 'bb-agent--run-json)
+                      (lambda (&rest args)
+                        (vow-resolved (when (equal (seq-take args 2) '("thread" "show"))
+                                        '((thread . ((id . "thr_1") (title . "One")))))))))
+             (vow-wait (bb-agent-thread--fetch-meta))
+             (append kept (list bb-agent-thread--queue))))))
+     '((((id . "qmsg_1"))) (10 . 100) nil))))
+
+(cort-deftest bb-agent/list-restart-ignores-the-exit-of-the-old-stream
+  '((:equal
+     (let ((bb-agent-list--events-process nil)
+           (bb-agent-list--events-state 'stopped)
+           (bb-agent-events-command '("sh" "-c" "exit 0")))
+       (bb-agent-list-events-start)
+       (let ((old bb-agent-list--events-process)
+             (deadline (+ (float-time) 5)))
+         ;; Only accepting output or waiting runs the sentinel.
+         (while (and (process-live-p old) (< (float-time) deadline))
+           (call-process "sleep" nil nil nil "0.05"))
+         (setq bb-agent-events-command '("sh" "-c" "exec sleep 60"))
+         (bb-agent-list-events-start)
+         (let ((new bb-agent-list--events-process))
+           (unwind-protect
+               (progn
+                 (dotimes (_ 5) (accept-process-output nil 0.05))
+                 (list (eq new bb-agent-list--events-process) (not (eq old new))
+                       bb-agent-list--events-state))
+             (bb-agent--stop-lines new)
+             (bb-agent-list-events-stop)))))
+     '(t t connecting))))
+
+(cort-deftest bb-agent/edit-last-message-takes-the-users-own-text
+  '((:equal
+     (let (edited)
+       (with-temp-buffer
+         (bb-agent-thread-mode)
+         (setq bb-agent-thread-id "thr_1")
+         (dolist (event
+                  (list (bb-agent-tests--event
+                         1 "client/turn/requested"
+                         '((requestId . "creq_1") (initiator . "user")
+                           (input . (((type . "text") (text . "Look at this"))
+                                     ((type . "localImage") (path . "/tmp/shot.png"))))))
+                        (bb-agent-tests--event
+                         2 "client/turn/requested"
+                         '((requestId . "creq_2") (initiator . "system")
+                           (systemMessageKind . "child-completed")
+                           (input . (((type . "text") (text . "[bb system] Child finished"))))))))
+           (bb-agent-timeline-apply bb-agent-thread--timeline event))
+         (cl-letf (((symbol-function 'bb-agent-thread-compose) #'ignore)
+                   ((symbol-function 'bb-agent-compose--find) (lambda (_) (current-buffer)))
+                   ((symbol-function 'bb-agent-compose-edit) (lambda (text) (setq edited text))))
+           (bb-agent-thread-edit-last-message)))
+       edited)
+     "Look at this")))
+
+(cort-deftest bb-agent/composer-header-does-not-run-the-cli
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-compose-mode)
+       (setq bb-agent-compose--settings '(:project "proj_1" :machine "host-a"))
+       (let ((calls 0))
+         (clrhash bb-agent--cache)
+         (cl-letf (((symbol-function 'bb-agent--run-json)
+                    (lambda (&rest _) (cl-incf calls) (vow-rejected '(error "offline")))))
+           (let ((offline (condition-case nil (bb-agent-compose--header 200) (error ""))))
+             (puthash '("project" "list") '(((id . "proj_1") (name . "demo"))) bb-agent--cache)
+             (let ((cached (condition-case nil (bb-agent-compose--header 200) (error ""))))
+               (clrhash bb-agent--cache)
+               (list calls (and (string-search "proj_1" offline) t)
+                     (and (string-search "demo" cached) t)))))))
+     '(0 t t))))
+
+(cort-deftest bb-agent/new-thread-sets-up-again-after-a-failure
+  '((:equal
+     (bb-agent-tests--with-fake dir
+       (cl-letf (((symbol-function 'bb-agent--local-machine) (lambda () (error "Offline"))))
+         (ignore-errors (bb-agent-new-thread)))
+       (cl-letf (((symbol-function 'bb-agent--local-machine) (lambda () "host-a")))
+         (bb-agent-new-thread))
+       (with-current-buffer "*bb new thread*"
+         (list (bb-agent-compose--get :machine) (bb-agent-compose--get :environment))))
+     '("host-a" checkout))))
+
+(cort-deftest bb-agent/copy-link-needs-the-loaded-thread
+  '((:equal
+     (with-temp-buffer
+       (bb-agent-thread-mode)
+       (setq bb-agent-thread-id "thr_1")
+       (let ((kill-ring nil) (kill-ring-yank-pointer nil)
+             (interprogram-cut-function nil))
+         (list (condition-case nil (progn (bb-agent-thread-copy-link) nil) (user-error 'refused))
+               kill-ring)))
+     '(refused nil))))
+
 ;;; bb-agent-tests.el ends here

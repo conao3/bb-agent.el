@@ -507,6 +507,8 @@ MODE defaults to `special-mode'."
   "Start following the thread list."
   (interactive)
   (unless (process-live-p bb-agent-list--events-process)
+    ;; Its sentinel may not have run; it must not reset the new process.
+    (bb-agent--stop-lines bb-agent-list--events-process)
     (let ((process (bb-agent--start-lines
                     "bb-events" '("changes" "follow-changes" "--targets" "Kind=thread-list")
                     #'bb-agent-list--on-record
@@ -794,19 +796,40 @@ VALUE is auto, stuck or off, as the GUI's Notify parent menu."
 (defun bb-agent-list-copy-link ()
   "Copy the GUI's link to the thread on the current line."
   (interactive)
-  (let ((url (bb-agent--thread-url (bb-agent-list--thread))))
-    (kill-new url)
-    (message "Copied %s" url)))
+  (bb-agent--copy-thread-url (bb-agent-list--thread)))
 
 (defun bb-agent-list-respond ()
-  "Answer the pending approval or question of the thread on the current line."
+  "Answer the pending approval or question of the thread on the current line.
+While the list shows that the thread waits, read its events until the
+request arrives; a long history arrives in parts."
   (interactive)
-  (let ((buffer (bb-agent-thread-open (bb-agent-list--thread-id) t)))
+  (let* ((id (bb-agent-list--thread-id))
+         (list-buffer (current-buffer))
+         (buffer (bb-agent-thread-open id t))
+         (deadline (+ (float-time) 30)))
+    (while (and (buffer-live-p buffer)
+                (not (bb-agent-list--ready-to-respond-p list-buffer buffer id))
+                (< (float-time) deadline))
+      (accept-process-output nil 0.1))
+    (unless (buffer-live-p buffer)
+      (user-error "The thread buffer was closed"))
     (with-current-buffer buffer
-      (let ((deadline (+ (float-time) 10)))
-        (while (and (not bb-agent-thread--loaded) (< (float-time) deadline))
-          (accept-process-output nil 0.1)))
       (bb-agent-thread-respond))))
+
+(defun bb-agent-list--ready-to-respond-p (list-buffer thread-buffer id)
+  "Return non-nil when waiting longer for a request of the thread ID is useless.
+LIST-BUFFER says whether the thread waits, and THREAD-BUFFER follows it."
+  (let ((waiting (and (buffer-live-p list-buffer)
+                      (eq (alist-get 'hasPendingInteraction
+                                     (seq-find (lambda (thread) (equal (alist-get 'id thread) id))
+                                               (buffer-local-value 'bb-agent-list--threads list-buffer)))
+                          t))))
+    (with-current-buffer thread-buffer
+      (or (stringp bb-agent-thread--connection)
+          (and (eq bb-agent-thread--connection 'live)
+               (if waiting
+                   (bb-agent-timeline-pending-interactions bb-agent-thread--timeline)
+                 bb-agent-thread--loaded))))))
 
 (defun bb-agent-list-filter (query)
   "Show only rows whose title or thread ID contains QUERY.
@@ -938,7 +961,7 @@ Choosing the current order again reverses it, as the GUI's menu does."
 \\{bb-agent-list-mode-map}"
   (setq-local bb-agent--refresh-function #'bb-agent-list--refresh)
   (setq-local revert-buffer-function (lambda (&rest _) (bb-agent-list-refresh)))
-  (setq-local mode-line-process '(:eval (bb-agent-list--mode-line)))
+  (setq-local mode-line-process '(:eval (string-replace "%" "%%" (bb-agent-list--mode-line))))
   (setq-local truncate-lines t)
   (add-hook 'window-size-change-functions #'bb-agent-list--window-resized nil t)
   (add-hook 'kill-buffer-hook #'bb-agent-list--kill nil t)

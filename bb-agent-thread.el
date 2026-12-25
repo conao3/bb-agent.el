@@ -28,6 +28,8 @@
 
 ;;; Code:
 
+;; `crm-separator' must be special where this file binds it.
+(require 'crm)
 (require 'bb-agent-core)
 (require 'bb-agent-timeline)
 (require 'bb-agent-compose)
@@ -642,7 +644,8 @@ pull request menu."
   (bb-agent--schedule-refresh (current-buffer)))
 
 (vow-defun bb-agent-thread--fetch-meta ()
-  "Fetch `bb thread show' and the context usage of the current thread."
+  "Fetch `bb thread show', the queue and the context usage of the current thread.
+The queue and the context usage keep their last value when reading them fails."
   (let* ((id bb-agent-thread-id)
          (meta (vow-await (bb-agent--run-json "thread" "show" id))))
     (setq bb-agent-thread--meta meta)
@@ -662,14 +665,16 @@ pull request menu."
       (with-current-buffer compose
         (rename-buffer (format "*bb compose: %s*" (truncate-string-to-width (or (bb-agent-thread--title-of meta) id) 50 nil nil "…")) t)))
     (setq bb-agent-thread--queue
-          (condition-case nil (vow-await (bb-agent--run-json "thread" "queue" "list" id)) (error nil)))
+          (condition-case nil
+              (vow-await (bb-agent--run-json "thread" "queue" "list" id))
+            (error bb-agent-thread--queue)))
     (force-mode-line-update)
-    (let ((context (condition-case nil
-                       (vow-await (bb-agent--run-json "thread" "context" id))
-                     (error nil))))
-      (let ((snapshot (bb-agent-thread--context-snapshot context)))
-        (setq bb-agent-thread--context (cons (alist-get 'usedTokens snapshot)
-                                             (alist-get 'contextWindowTokens snapshot)))))
+    (setq bb-agent-thread--context
+          (condition-case nil
+              (let ((snapshot (bb-agent-thread--context-snapshot
+                               (vow-await (bb-agent--run-json "thread" "context" id)))))
+                (cons (alist-get 'usedTokens snapshot) (alist-get 'contextWindowTokens snapshot)))
+            (error bb-agent-thread--context)))
     (force-mode-line-update)
     (bb-agent-thread--schedule-redraw)))
 
@@ -837,6 +842,22 @@ Signal a user error instead of acting on a stale card or minibuffer choice."
                                  (_ "denied"))
                   (car (split-string label "\n"))))))))
 
+(defun bb-agent-thread--read-answer-text (prompt)
+  "Read an answer with PROMPT and signal an error when it is blank."
+  (let ((text (read-string prompt)))
+    (when (string-blank-p text)
+      (user-error "Write an answer"))
+    text))
+
+(defun bb-agent-thread--choice-separator (labels)
+  "Return a `crm-separator' that matches none of LABELS, if there is one."
+  (or (seq-find (lambda (separator)
+                  (not (seq-some (lambda (label) (string-match-p separator label)) labels)))
+                (list crm-separator
+                      (propertize "[ \t]*;[ \t]*" 'separator ";" 'description "semicolon-separated list")
+                      (propertize "[ \t]*|[ \t]*" 'separator "|" 'description "bar-separated list")))
+      crm-separator))
+
 (defun bb-agent-thread--read-answer (question)
   "Read the answer to QUESTION and return its arguments for `bb ... answer'."
   (let* ((id (alist-get 'id question))
@@ -847,18 +868,23 @@ Signal a user error instead of acting on a stale card or minibuffer choice."
          (other "Other…"))
     (cond
      ((null options)
-      (list "--text" (format "%s=%s" id (read-string prompt))))
+      (list "--text" (format "%s=%s" id (bb-agent-thread--read-answer-text prompt))))
      ((eq (alist-get 'multiSelect question) t)
-      (let ((choices (completing-read-multiple prompt (mapcar #'car options) nil t)))
+      (let* ((labels (mapcar #'car options))
+             (choices (let ((crm-separator (bb-agent-thread--choice-separator labels)))
+                        (or (delete "" (completing-read-multiple prompt labels nil t))
+                            (user-error "Choose at least one option")))))
         (mapcan (lambda (label) (list "--choice" (format "%s=%s" id (cdr (assoc label options)))))
                 choices)))
      (t
       (let ((choice (completing-read prompt (append (mapcar #'car options)
                                                     (when (alist-get 'allowFreeText question) (list other)))
                                      nil t)))
-        (if (equal choice other)
-            (list "--text" (format "%s=%s" id (read-string "Answer: ")))
-          (list "--choice" (format "%s=%s" id (cdr (assoc choice options))))))))))
+        (cond
+         ((string-empty-p choice) (user-error "Choose an option"))
+         ((equal choice other)
+          (list "--text" (format "%s=%s" id (bb-agent-thread--read-answer-text "Answer: "))))
+         (t (list "--choice" (format "%s=%s" id (cdr (assoc choice options)))))))))))
 
 (defun bb-agent-thread--answer (interaction-id)
   "Answer the questions of INTERACTION-ID in the current thread."
@@ -956,25 +982,29 @@ Signal a user error instead of acting on a stale card or minibuffer choice."
                                                 (bb-agent-timeline--get output 'thread 'id)))))))
 
 (defun bb-agent-thread-edit-last-message ()
-  "Edit the last user message in the composer.
+  "Edit the last message that the user wrote in the composer.
 Sending it replaces the message and runs the thread again from there."
   (interactive)
   (let ((id (bb-agent-thread--id))
-        (last (seq-find (lambda (item) (eq (bb-agent-item-kind item) 'user))
+        (last (seq-find (lambda (item)
+                          (and (eq (bb-agent-item-kind item) 'user)
+                               (member (alist-get 'initiator (bb-agent-item-data item)) '("user" nil))))
                         (bb-agent-timeline-items bb-agent-thread--timeline))))
     (unless last
       (user-error "This thread has no message to edit"))
     (bb-agent-thread-compose)
     (with-current-buffer (bb-agent-compose--find id)
-      (bb-agent-compose-edit (bb-agent-item-text last)))))
+      ;; The timeline's text also names attachments, which are not message text.
+      (bb-agent-compose-edit
+       (bb-agent-timeline--input-text
+        (seq-filter (lambda (part) (equal (alist-get 'type part) "text"))
+                    (alist-get 'input (bb-agent-item-data last))))))))
 
 (defun bb-agent-thread-copy-link ()
   "Copy the GUI's link to the thread."
   (interactive)
-  (let ((url (bb-agent--thread-url (or (alist-get 'thread bb-agent-thread--meta)
-                                       (list (cons 'id (bb-agent-thread--id)))))))
-    (kill-new url)
-    (message "Copied %s" url)))
+  (bb-agent-thread--id)
+  (bb-agent--copy-thread-url (alist-get 'thread bb-agent-thread--meta)))
 
 (defun bb-agent-thread-rename (title)
   "Rename the thread to TITLE."
