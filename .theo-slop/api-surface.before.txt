@@ -1,0 +1,183 @@
+command bb-agent nil
+command bb-agent-clear-cache nil
+command bb-agent-compose-attach (file)
+command bb-agent-compose-back nil
+command bb-agent-compose-cancel-edit nil
+command bb-agent-compose-choose-branch (branch)
+command bb-agent-compose-choose-environment nil
+command bb-agent-compose-choose-machine nil
+command bb-agent-compose-choose-model nil
+command bb-agent-compose-choose-permission nil
+command bb-agent-compose-choose-project nil
+command bb-agent-compose-choose-reasoning nil
+command bb-agent-compose-clear-attachments nil
+command bb-agent-compose-mode nil
+command bb-agent-compose-queue nil
+command bb-agent-compose-send (steer)
+command bb-agent-compose-send-later (when)
+command bb-agent-compose-stop nil
+command bb-agent-compose-toggle-fast nil
+command bb-agent-compose-toggle-plan nil
+command bb-agent-list nil
+command bb-agent-list-archive nil
+command bb-agent-list-choose-group (group)
+command bb-agent-list-choose-sort (sort)
+command bb-agent-list-copy-link nil
+command bb-agent-list-delete nil
+command bb-agent-list-delete-section (id)
+command bb-agent-list-events-start nil
+command bb-agent-list-events-stop nil
+command bb-agent-list-filter (query)
+command bb-agent-list-mark nil
+command bb-agent-list-mode nil
+command bb-agent-list-move-to-section (section)
+command bb-agent-list-next nil
+command bb-agent-list-next-attention nil
+command bb-agent-list-open (other-window)
+command bb-agent-list-open-other-window nil
+command bb-agent-list-parent-notifications (value)
+command bb-agent-list-previous nil
+command bb-agent-list-refresh nil
+command bb-agent-list-regenerate-title nil
+command bb-agent-list-rename (title)
+command bb-agent-list-rename-section (id name)
+command bb-agent-list-respond nil
+command bb-agent-list-search (query)
+command bb-agent-list-set-parent (parent)
+command bb-agent-list-toggle-archived nil
+command bb-agent-list-toggle-group (&optional group)
+command bb-agent-list-toggle-pin nil
+command bb-agent-list-toggle-read nil
+command bb-agent-list-unmark nil
+command bb-agent-list-unmark-all nil
+command bb-agent-new-thread nil
+command bb-agent-thread-archive nil
+command bb-agent-thread-clear nil
+command bb-agent-thread-compact nil
+command bb-agent-thread-compose nil
+command bb-agent-thread-context nil
+command bb-agent-thread-copy-link nil
+command bb-agent-thread-diff (target)
+command bb-agent-thread-edit-last-message nil
+command bb-agent-thread-fork nil
+command bb-agent-thread-info nil
+command bb-agent-thread-mode nil
+command bb-agent-thread-next-item nil
+command bb-agent-thread-next-message nil
+command bb-agent-thread-open (thread-id &optional other-window)
+command bb-agent-thread-previous-item nil
+command bb-agent-thread-previous-message nil
+command bb-agent-thread-pull-request (action)
+command bb-agent-thread-reconnect nil
+command bb-agent-thread-redraw nil
+command bb-agent-thread-reload nil
+command bb-agent-thread-rename (title)
+command bb-agent-thread-respond nil
+command bb-agent-thread-restore-environment nil
+command bb-agent-thread-retry nil
+command bb-agent-thread-stop nil
+command bb-agent-thread-terminal nil
+command bb-agent-thread-toggle-all nil
+command bb-agent-thread-toggle-fold nil
+command bb-agent-thread-unarchive nil
+command bb-agent-updates nil
+command bb-agent-updates-apply-app nil
+command bb-agent-updates-apply-providers nil
+command bb-agent-updates-mode nil
+command bb-agent-usage nil
+face bb-agent-attention
+face bb-agent-detail
+face bb-agent-failed
+face bb-agent-list-group
+face bb-agent-list-unread
+face bb-agent-reasoning
+face bb-agent-running
+face bb-agent-turn
+face bb-agent-user
+face bb-agent-user-body
+face bb-agent-work
+feature bb-agent
+feature bb-agent-compose
+feature bb-agent-core
+feature bb-agent-list
+feature bb-agent-thread
+feature bb-agent-timeline
+function bb-agent-check-events-version nil
+function bb-agent-compose-completion-at-point nil
+function bb-agent-compose-edit (text)
+function bb-agent-compose-show (thread-id thread-buffer &optional no-select)
+function bb-agent-item-completed-at (x)
+function bb-agent-item-created-seq (x)
+function bb-agent-item-data (x)
+function bb-agent-item-id (x)
+function bb-agent-item-kind (x)
+function bb-agent-item-output (x)
+function bb-agent-item-p (x)
+function bb-agent-item-seq (x)
+function bb-agent-item-started-at (x)
+function bb-agent-item-status (x)
+function bb-agent-item-text (x)
+function bb-agent-item-turn (x)
+function bb-agent-list-redraw nil
+function bb-agent-thread-buffer (thread-id)
+function bb-agent-thread-goto-seq (buffer seq)
+function bb-agent-thread-running-p (thread-id)
+function bb-agent-thread-show-latest (thread-id)
+function bb-agent-timeline-apply (timeline event)
+function bb-agent-timeline-create nil
+function bb-agent-timeline-index (x)
+function bb-agent-timeline-insert (timeline &optional now)
+function bb-agent-timeline-item-list (timeline)
+function bb-agent-timeline-items (x)
+function bb-agent-timeline-last-seq (x)
+function bb-agent-timeline-open-p (key default)
+function bb-agent-timeline-p (x)
+function bb-agent-timeline-pending-interactions (timeline)
+function bb-agent-timeline-running-p (timeline)
+function bb-agent-timeline-running-turns (x)
+function bb-agent-timeline-summary (items)
+function bb-agent-timeline-title (x)
+function bb-agent-timeline-toggle (key default)
+function bb-agent-timeline-turn-seqs (x)
+function bb-agent-timeline-turn-starts (x)
+function copy-bb-agent-item (arg)
+function copy-bb-agent-timeline (arg)
+group bb-agent
+group bb-agent-timeline
+option bb-agent-change-functions
+option bb-agent-cli-command
+option bb-agent-compose-followup
+option bb-agent-compose-height
+option bb-agent-events-command
+option bb-agent-list-group-by
+option bb-agent-list-sort
+option bb-agent-refresh-delay
+option bb-agent-thread-mark-read
+option bb-agent-thread-redraw-delay
+option bb-agent-timeline-fontify-markdown
+option bb-agent-timeline-output-lines
+option bb-agent-timeline-user-fold-lines
+variable bb-agent-compose-mode-abbrev-table
+variable bb-agent-compose-mode-hook
+variable bb-agent-compose-mode-map
+variable bb-agent-compose-mode-syntax-table
+variable bb-agent-compose-permission-modes
+variable bb-agent-compose-thread-id
+variable bb-agent-events-minimum-version
+variable bb-agent-list-buffer-name
+variable bb-agent-list-mode-abbrev-table
+variable bb-agent-list-mode-hook
+variable bb-agent-list-mode-map
+variable bb-agent-list-mode-syntax-table
+variable bb-agent-thread-id
+variable bb-agent-thread-mode-abbrev-table
+variable bb-agent-thread-mode-hook
+variable bb-agent-thread-mode-map
+variable bb-agent-thread-mode-syntax-table
+variable bb-agent-timeline-action-function
+variable bb-agent-timeline-completed-turns
+variable bb-agent-timeline-unread-cutoff
+variable bb-agent-updates-mode-abbrev-table
+variable bb-agent-updates-mode-hook
+variable bb-agent-updates-mode-map
+variable bb-agent-updates-mode-syntax-table

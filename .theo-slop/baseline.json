@@ -1,0 +1,70 @@
+{
+  "command": "../scratch/emacs -L ../scratch/ansi.el --eval '(setq native-comp-enable-subr-trampolines nil native-comp-eln-load-path nil native-comp-jit-compilation nil)' -l minibuffer.elc -l test/bb-agent-tests.el -f cort-test-run",
+  "runs": [
+    {
+      "seconds": 3.328521,
+      "exit": 0,
+      "passed": 125
+    },
+    {
+      "seconds": 2.545414,
+      "exit": 0,
+      "passed": 125
+    },
+    {
+      "seconds": 2.648326,
+      "exit": 0,
+      "passed": 125
+    },
+    {
+      "seconds": 3.025421,
+      "exit": 0,
+      "passed": 125
+    },
+    {
+      "seconds": 3.100453,
+      "exit": 0,
+      "passed": 125
+    },
+    {
+      "seconds": 2.890401,
+      "exit": 0,
+      "passed": 125
+    },
+    {
+      "seconds": 2.788074,
+      "exit": 0,
+      "passed": 125
+    },
+    {
+      "seconds": 2.603672,
+      "exit": 0,
+      "passed": 125
+    },
+    {
+      "seconds": 2.667666,
+      "exit": 0,
+      "passed": 125
+    },
+    {
+      "seconds": 2.611286,
+      "exit": 0,
+      "passed": 125
+    }
+  ],
+  "base": "9796e26bea789462e031d2ab004f14ce895567b1",
+  "environment": "Codex Cloud x86_64 Debian 13, Debian emacs-nox 31.1+1-5, source Elisp",
+  "vow": "205af0d01731b55db545239d13799cec1c8b7c64",
+  "cort": "8c32160e9462d5214a5c2b9526a1b1c6bed13985",
+  "ansi": "584be727097c9e34638d8c6161560de60202fb18",
+  "launcher": "emacs -Q --batch -L /workspace/scratch/vow.el -L /workspace/scratch/cort.el -L .",
+  "timing": "Python perf_counter around each fresh process including startup and fixture cleanup. Native trampolines disabled and minibuffer bytecode loaded to support mocked primitives in the relocated installation.",
+  "tests_per_run": 125,
+  "observed_flakes": 0,
+  "median_seconds": 2.72787,
+  "mean_seconds": 2.8209234,
+  "total_seconds": 28.209234,
+  "minimum_seconds": 2.545414,
+  "maximum_seconds": 3.328521,
+  "verification_limit": "nix develop --command make check exited 127. Nix and Keg unavailable on PATH. No Keg lint or build."
+}

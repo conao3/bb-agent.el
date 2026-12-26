@@ -1,0 +1,146 @@
+{
+  "base": "9796e26bea789462e031d2ab004f14ce895567b1",
+  "scope": [
+    ".dir-locals.el",
+    "bb-agent-compose.el",
+    "bb-agent-core.el",
+    "bb-agent-list.el",
+    "bb-agent-thread.el",
+    "bb-agent-timeline.el",
+    "bb-agent.el",
+    "test/bb-agent-tests.el",
+    "test/fake-bb",
+    "test/fake-bb-events",
+    "Keg",
+    "Makefile",
+    "flake.nix"
+  ],
+  "notes": [
+    "Stage 1 candidates require independent verification. No complete test is classified as incapable of failure.",
+    "No code-restating comments warrant a finding. The sentinel and recursive-read comments explain ordering constraints.",
+    "Child process lifetimes and staged event delivery are excluded. The fixed wait finding concerns the parent only.",
+    "The API inventory covers loaded public definitions, features, generated accessors, copiers, mode support variables, faces and groups. A double hyphen marks private names. Nil in the argument column denotes no parameters."
+  ],
+  "count": 17,
+  "findings": [
+    {
+      "id": "F01",
+      "category": "Weak assertion",
+      "location": "test/bb-agent-tests.el:367",
+      "evidence": "The last thread-follows-events check calls the composer factory. It creates the missing buffer itself, so removal of composer setup still satisfies this field. The other fields can fail.",
+      "verification": "Suppress compose-show and inspect compose--find before calling the factory."
+    },
+    {
+      "id": "F02",
+      "category": "Equivalent inputs",
+      "location": "test/bb-agent-tests.el:497-499",
+      "evidence": "The second unread-line assertion compares a nil cutoff with the default nil cutoff. Both renders create fresh buffers, so a deterministic renderer that always inserts NEW passes this comparison.",
+      "verification": "Force an unconditional marker and compare the result with a literal no-marker expectation."
+    },
+    {
+      "id": "F03",
+      "category": "Fixture isolation",
+      "location": "test/bb-agent-tests.el:317-318",
+      "evidence": "Fake command teardown deletes every Emacs process, including processes started outside the fixture.",
+      "verification": "In a disposable batch Emacs start a separate pipe process before the fixture and check its liveness afterwards."
+    },
+    {
+      "id": "F04",
+      "category": "Fixed wait",
+      "location": "test/bb-agent-tests.el:1276-1283",
+      "evidence": "The parent polls with an external 50 ms sleep to defer sentinel dispatch. After restarting it always pumps five 50 ms windows, up to 250 ms even when the old sentinel already ran.",
+      "verification": "Preserve deferred dispatch before restart. Track completion of the old sentinel and stop pumping once observed, with a deadline."
+    },
+    {
+      "id": "F05",
+      "category": "Sorting bug",
+      "location": "bb-agent-list.el:151-160,870-884",
+      "evidence": "Choosing title from updated reports ascending but sorts A and B as B then A in Emacs 31.1. The title comparator inverts the descending flag.",
+      "verification": "Check both directions against the displayed direction after choosing title twice."
+    },
+    {
+      "id": "F06",
+      "category": "Cache miss",
+      "location": "bb-agent-core.el:345-349",
+      "evidence": "An empty JSON array parses to nil. The cache treats a stored nil as absent. Two project lookups with a resolved nil result invoked the runner twice. Section grouping also looks up sections per row.",
+      "verification": "Count calls for two empty results, clear the cache and verify that the next lookup fetches again."
+    },
+    {
+      "id": "F07",
+      "category": "Decision handling",
+      "location": "bb-agent-timeline.el:909-927",
+      "evidence": "Parsing an approval with an explicit empty availableDecisions array yields nil. The fallback then offers Allow once, Allow for session and Deny. This demonstrates local button behavior only.",
+      "verification": "Confirm the protocol meaning of an empty array and compare missing, empty and restricted decision lists."
+    },
+    {
+      "id": "F08",
+      "category": "Diff count bug",
+      "location": "bb-agent-timeline.el:371-380",
+      "evidence": "The counter skips all lines beginning with three plus or minus signs. A one-line hunk replacing --old with ++new produced (0 . 0) instead of (1 . 1).",
+      "verification": "Check a unified diff with file headers, a hunk header and those two content lines."
+    },
+    {
+      "id": "F09",
+      "category": "Fold boundary",
+      "location": "bb-agent-timeline.el:776-784",
+      "evidence": "A trimmed 13-line message contains 12 newlines. The default limit is 12 lines, but the strict newline comparison leaves this message open.",
+      "verification": "Render 12, 13 and 14 nonblank lines with the default option and inspect the initial fold."
+    },
+    {
+      "id": "F10",
+      "category": "Redundant wrapper",
+      "location": "bb-agent-core.el:252-254,269",
+      "evidence": "The private two-string comparator duplicates Emacs version< by parsing both versions and calling version-list-<.",
+      "verification": "Compare results for 0.2.9, 0.3.0 and 0.3.0.1 against the minimum version."
+    },
+    {
+      "id": "F11",
+      "category": "Duplicate branch",
+      "location": "bb-agent-timeline.el:1048-1056",
+      "evidence": "The singleton and fallback branches of close-step return identical work segments. The renderer already handles singleton segments.",
+      "verification": "Compare empty, reasoning-only, one-command and mixed segments."
+    },
+    {
+      "id": "F12",
+      "category": "Unreachable rendering",
+      "location": "bb-agent-timeline.el:314-317,631-634,685,688-690,1238-1256",
+      "evidence": "Interactions and warnings are outside work-kinds. Normal segment dispatch sends them to the interaction and line renderers, bypassing the corresponding work title, body and fold exceptions.",
+      "verification": "Trace insert-work for pending questions and provider warnings in flat and collapsed turns."
+    },
+    {
+      "id": "F13",
+      "category": "Unused face",
+      "location": "bb-agent-timeline.el:77",
+      "evidence": "The public bb-agent-turn face has no in-tree rendering reference. The turn case in insert-line emits no text. External customization remains possible.",
+      "verification": "Check external users before considering any public API change."
+    },
+    {
+      "id": "F14",
+      "category": "Duplicate scan",
+      "location": "bb-agent-timeline.el:1033-1034",
+      "evidence": "Group face and title independently scan the same items with the same running predicate. A finished group traverses every item twice.",
+      "verification": "Count predicate calls for a completed group and compare face and text for live groups."
+    },
+    {
+      "id": "F15",
+      "category": "Duplicate request",
+      "location": "bb-agent-thread.el:650,1182-1202",
+      "evidence": "A fresh thread starts metadata refresh and independently requests the same thread show JSON for unread placement. Both read the same ID.",
+      "verification": "Count show calls on first open with reconnect disabled. Preserve read timing, search positioning and reopening behavior."
+    },
+    {
+      "id": "F16",
+      "category": "Duplicate action",
+      "location": "bb-agent-compose.el:533-538 and bb-agent-thread.el:942-946",
+      "evidence": "The composer and thread commands issue the same stop command and success message. Their ID guards differ.",
+      "verification": "Compare both commands with a loaded thread and preserve the new composer no-op."
+    },
+    {
+      "id": "F17",
+      "category": "Repeated lookup",
+      "location": "bb-agent-list.el:182-200",
+      "evidence": "Both parent checks use linear membership on the complete ID list. The full redraw measurement in 10wh.md isolates this choice.",
+      "verification": "Compare order, depth, missing parents and rendered properties with an equal hash table."
+    }
+  ]
+}
