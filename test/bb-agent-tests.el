@@ -295,6 +295,10 @@
   (let ((process-environment (cons (concat "BB_FAKE_DIR=" dir) process-environment))
         (bb-agent-cli-command (list (expand-file-name "fake-bb" bb-agent-tests--directory)))
         (bb-agent-events-command (list (expand-file-name "fake-bb-events" bb-agent-tests--directory)))
+        (existing-processes (process-list))
+        (existing-buffers (buffer-list))
+        (bb-agent-list--events-process nil)
+        (bb-agent-list--events-state 'stopped)
         (bb-agent-refresh-delay 0.01)
         (bb-agent--events-version-checked nil)
         (inhibit-message t))
@@ -302,10 +306,14 @@
     (unwind-protect
         (funcall function)
       (bb-agent-list-events-stop)
-      (dolist (buffer (buffer-list))
+      (dolist (buffer (cl-set-difference (buffer-list) existing-buffers))
         (when (memq (buffer-local-value 'major-mode buffer)
                     '(bb-agent-thread-mode bb-agent-list-mode bb-agent-compose-mode))
           (kill-buffer buffer)))
+      (dolist (process (cl-set-difference (process-list) existing-processes))
+        (when (member (car (process-command process))
+                      (list (car bb-agent-cli-command) (car bb-agent-events-command)))
+          (delete-process process)))
       (clrhash bb-agent--cache))))
 
 (defmacro bb-agent-tests--with-fake (dir &rest body)
@@ -314,8 +322,6 @@
   `(let ((,dir (make-temp-file "bb-agent-tests-" t)))
      (unwind-protect
          (bb-agent-tests--call ,dir (lambda () ,@body))
-       (dolist (process (process-list))
-         (delete-process process))
        (delete-directory ,dir t))))
 
 (defun bb-agent-tests--list ()
@@ -364,7 +370,7 @@
             (with-current-buffer buffer (and (string-match-p "feature" (bb-agent-thread--header)) t))
             (seq-find (lambda (line) (string-prefix-p "threads" line)) (bb-agent-tests--calls dir t))
             (and (member "thread read thr_1" (bb-agent-tests--calls dir)) t)
-            (and (bb-agent-compose--buffer "thr_1") t)))))
+            (and (bb-agent-compose--find "thr_1") t)))))
 
 (defun bb-agent-tests--resolve (decision)
   "Answer a pending approval with DECISION and return the recorded call."
@@ -494,9 +500,6 @@
   '((:equal (let ((bb-agent-timeline-unread-cutoff 2500))
               (bb-agent-tests--render (bb-agent-tests--events)))
             "\n▾ You  00:00\n  Fix the build\n▸ Provisioned thread 0s\n▸ Ran 1 command, edited 1 file  1 error\n\n  NEW ────────────────────────────────────────\n\nFixed the Makefile.\n")
-    (:equal (let ((bb-agent-timeline-unread-cutoff nil))
-              (bb-agent-tests--render (bb-agent-tests--events)))
-            (bb-agent-tests--render (bb-agent-tests--events)))
     (:equal (let ((bb-agent-timeline-unread-cutoff 2500))
               (with-temp-buffer
                 (bb-agent-timeline-insert (bb-agent-timeline-create))
@@ -584,6 +587,51 @@
                       ((symbol-function 'window-body-width) (lambda (&rest _) 30)))
               (bb-agent-list--fit-layout))
             '(23))))
+
+(cort-deftest bb-agent/fake-preserves-existing-processes
+  '((:equal (let ((pipe (make-pipe-process :name "unrelated" :noquery t)))
+              (unwind-protect
+                  (progn
+                    (bb-agent-tests--with-fake dir nil)
+                    (and (process-live-p pipe) t))
+                (delete-process pipe)))
+            t)))
+
+(cort-deftest bb-agent/cache-empty-list
+  '((:equal (let ((bb-agent--cache (make-hash-table :test #'equal)) (calls 0))
+              (cl-letf (((symbol-function 'bb-agent--run-json)
+                         (lambda (&rest _) (cl-incf calls) (vow-resolved nil))))
+                (bb-agent--projects)
+                (bb-agent--projects)
+                (bb-agent-clear-cache)
+                (bb-agent--projects)
+                calls))
+            2)))
+
+(cort-deftest bb-agent/list-sort-direction
+  '((:equal (let ((bb-agent-list-sort 'updated)
+                  (bb-agent-list--descending t)
+                  (threads '(((title . "B") (updatedAt . 2)) ((title . "a") (updatedAt . 1)))))
+              (cl-letf (((symbol-function 'bb-agent-list-redraw) #'ignore))
+                (mapcar (lambda (sort)
+                          (bb-agent-list-choose-sort sort)
+                          (alist-get 'title (car (bb-agent-list--sorted threads))))
+                        '(title title updated))))
+            '("a" "B" "B"))))
+
+(cort-deftest bb-agent/diff-header-like-content
+  '((:equal (bb-agent-timeline--change-stats
+             '((diff . "--- a\n+++ b\n@@ -1,2 +1,2 @@\n---old\n--- old\n+++new\n+++ new\n")))
+            '(2 . 2))))
+
+(cort-deftest bb-agent/user-fold-limit
+  '((:equal (let ((bb-agent-timeline-user-fold-lines 2))
+              (mapcar (lambda (text)
+                        (with-temp-buffer
+                          (bb-agent-timeline--insert-user (bb-agent-item--create :id "u" :text text))
+                          (and (string-search "body" (buffer-string)) t)))
+                      '("body\ntwo" "body\ntwo\nthree")))
+            '(t nil))))
 
 (cort-deftest bb-agent/list-nests-children
   '((:equal (mapcar (lambda (entry) (cons (alist-get 'id (car entry)) (cdr entry)))
@@ -1279,13 +1327,12 @@
          (bb-agent-list-events-start)
          (let ((new bb-agent-list--events-process))
            (unwind-protect
-               (progn
-                 (dotimes (_ 5) (accept-process-output nil 0.05))
-                 (list (eq new bb-agent-list--events-process) (not (eq old new))
-                       bb-agent-list--events-state))
+               (list (bb-agent-tests--wait (lambda () (process-get old 'bb-agent-exited)))
+                     (eq new bb-agent-list--events-process) (not (eq old new))
+                     bb-agent-list--events-state)
              (bb-agent--stop-lines new)
              (bb-agent-list-events-stop)))))
-     '(t t connecting))))
+     '(t t t connecting))))
 
 (cort-deftest bb-agent/edit-last-message-takes-the-users-own-text
   '((:equal

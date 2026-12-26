@@ -249,10 +249,6 @@ Without an \"Error:\" line, it is the first line that is not blank."
 (defvar bb-agent--events-version-checked nil
   "Non-nil once bb-events was found to be new enough.")
 
-(defun bb-agent--version< (a b)
-  "Return non-nil when the version string A is older than B."
-  (version-list-< (version-to-list a) (version-to-list b)))
-
 (defun bb-agent-check-events-version ()
   "Signal an error unless bb-events is installed and new enough."
   (unless bb-agent--events-version-checked
@@ -266,7 +262,7 @@ Without an \"Error:\" line, it is the first line that is not blank."
       (cond
        ((or (null version) (not (string-match-p "\\`[0-9]+\\(?:\\.[0-9]+\\)*\\'" version)))
         (user-error "Cannot run bb-events; install it and set `bb-agent-events-command'"))
-       ((bb-agent--version< version bb-agent-events-minimum-version)
+       ((version< version bb-agent-events-minimum-version)
         (user-error "The bb-events %s is too old; bb-agent needs %s or newer"
                     version bb-agent-events-minimum-version))
        (t (setq bb-agent--events-version-checked t))))))
@@ -345,8 +341,10 @@ DEFAULT is the key offered first."
 (defun bb-agent--cached-json (&rest args)
   "Return the parsed output of the bb CLI ARGS, from the cache when present.
 The call waits for the CLI, so use it in interactive commands only."
-  (or (gethash args bb-agent--cache)
-      (puthash args (vow-wait (apply #'bb-agent--run-json args)) bb-agent--cache)))
+  (let ((cached (gethash args bb-agent--cache :missing)))
+    (if (eq cached :missing)
+        (puthash args (vow-wait (apply #'bb-agent--run-json args)) bb-agent--cache)
+      cached)))
 
 (defun bb-agent--cache-peek (&rest args)
   "Return the cached output of the bb CLI ARGS, or nil, without running it."

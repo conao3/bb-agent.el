@@ -370,10 +370,12 @@ timeline matches what reading the thread again shows."
 
 (defun bb-agent-timeline--change-stats (change)
   "Return (ADDED . REMOVED) line counts of the diff in CHANGE."
-  (let ((added 0) (removed 0))
+  (let ((added 0) (removed 0) in-hunk)
     (dolist (line (split-string (or (alist-get 'diff change) "") "\n"))
-      (cond ((string-prefix-p "+++" line))
-            ((string-prefix-p "---" line))
+      (cond ((string-prefix-p "@@ " line) (setq in-hunk t))
+            ((string-prefix-p "diff " line) (setq in-hunk nil))
+            ((and (not in-hunk) (or (string-prefix-p "+++" line)
+                                    (string-prefix-p "---" line))))
             ((string-prefix-p "+" line) (cl-incf added))
             ((string-prefix-p "-" line) (cl-incf removed))))
     (cons added removed)))
@@ -628,10 +630,6 @@ ANCHOR names the item that the line belongs to."
                                      (or (alist-get 'description data) "")))
             ('contextCompaction (or (bb-agent-timeline--label item)
                                     (if running "Compacting context" "Compacted context")))
-            ('interaction (format "%s: %s"
-                                  (bb-agent-timeline--capitalize-first (bb-agent-timeline--resolution-text data))
-                                  (car (split-string (bb-agent-timeline--interaction-title data) "\n"))))
-            ('warning (format "Warning: %s" (car (split-string (or (alist-get 'summary data) "") "\n"))))
             (kind (format "%s" (or (bb-agent-timeline--label item) kind))))))
     (concat (string-trim title) (if failed "  ✗" ""))))
 
@@ -682,12 +680,11 @@ ANCHOR names the item that the line belongs to."
                      (bb-agent-timeline--insert-body summary 'default)))
       ('backgroundTask (when-let* ((summary (alist-get 'summary data)))
                          (bb-agent-timeline--insert-body summary 'default)))
-      ('warning (bb-agent-timeline--insert-body (or (alist-get 'summary data) "") 'shadow))
       (_ nil))))
 
 (defun bb-agent-timeline--has-body-p (item)
   "Return non-nil when the work ITEM has details to open."
-  (not (memq (bb-agent-item-kind item) '(fileRead webSearch search contextCompaction interaction))))
+  (not (memq (bb-agent-item-kind item) '(fileRead webSearch search contextCompaction))))
 
 (defun bb-agent-timeline--json (value)
   "Return VALUE as indented JSON text."
@@ -781,7 +778,7 @@ ANCHOR names the item that the line belongs to."
          (raw (string-trim (or (bb-agent-item-text item) "")))
          (plan (string-prefix-p "/plan " raw))
          (text (if plan (substring raw (length "/plan ")) raw))
-         (long (> (cl-count ?\n text) bb-agent-timeline-user-fold-lines))
+         (long (>= (cl-count ?\n text) bb-agent-timeline-user-fold-lines))
          (start (point))
          (who (pcase initiator
                 ((or "user" 'nil) "You")
@@ -1052,7 +1049,6 @@ under one summary."
   (cond ((null run) nil)
         ((cl-every (lambda (item) (eq (bb-agent-item-kind item) 'reasoning)) run)
          (mapcar (lambda (item) (cons 'single item)) run))
-        ((null (cdr run)) (list (cons 'work run)))
         (t (list (cons 'work run)))))
 
 (defun bb-agent-timeline--bundles (run live)

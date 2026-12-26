@@ -157,7 +157,7 @@
     (sort (copy-sequence threads)
           :key key
           :lessp (if (eq bb-agent-list-sort 'title) #'string< #'<)
-          :reverse (if (eq bb-agent-list-sort 'title) (not bb-agent-list--descending) bb-agent-list--descending))))
+          :reverse bb-agent-list--descending)))
 
 (defun bb-agent-list--group-of (thread projects machines)
   "Return the group heading of THREAD, naming from PROJECTS and MACHINES."
@@ -182,12 +182,14 @@
 (defun bb-agent-list--nest (threads)
   "Return THREADS with each child after its parent, as (THREAD . DEPTH).
 A thread whose parent is not among THREADS stays at the top level."
-  (let* ((ids (mapcar (lambda (thread) (alist-get 'id thread)) threads))
-         (children (make-hash-table :test #'equal))
-         (result nil))
+  (let ((ids (make-hash-table :test #'equal))
+        (children (make-hash-table :test #'equal))
+        result)
+    (dolist (thread threads)
+      (puthash (alist-get 'id thread) t ids))
     (dolist (thread threads)
       (let ((parent (alist-get 'parentThreadId thread)))
-        (when (and parent (member parent ids))
+        (when (and parent (gethash parent ids))
           (push thread (gethash parent children)))))
     (cl-labels ((walk (thread depth)
                   (push (cons thread depth) result)
@@ -195,7 +197,7 @@ A thread whose parent is not among THREADS stays at the top level."
                     (walk child (1+ depth)))))
       (dolist (thread threads)
         (let ((parent (alist-get 'parentThreadId thread)))
-          (unless (and parent (member parent ids))
+          (unless (and parent (gethash parent ids))
             (walk thread 0)))))
     (nreverse result)))
 
